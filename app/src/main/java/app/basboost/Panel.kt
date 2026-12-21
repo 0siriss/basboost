@@ -5,7 +5,9 @@ import android.graphics.Typeface
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -19,6 +21,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.util.Locale
@@ -53,11 +56,12 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
         draft = if (index < 0) vm.target else vm.presets[index]
         edit = index
     }
-    BackHandler(page != 0) { page = 0 }
+    var diagnostics by rememberSaveable(vm.ble, page) { mutableStateOf(false) }
+    BackHandler(page != 0) { if (diagnostics) diagnostics = false else page = 0 }
     MaterialTheme(colorScheme = Scheme) {
         BoxWithConstraints(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
             val wide = maxWidth > maxHeight && maxWidth >= 540.dp
-            val nav: @Composable () -> Unit = { Navigation(page, wide) { page = it } }
+            val nav: @Composable () -> Unit = { Navigation(page, wide) { diagnostics = false; page = it } }
             Column(Modifier.fillMaxSize().widthIn(max = 1100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -75,16 +79,21 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                 if (vm.ble) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp)) {
                         Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text("Давление моделирует ESP32 · Только просмотр", color = Muted, fontSize = 13.sp)
+                        Text(when (vm.mapConfig?.real) {
+                            true -> if (vm.hasSample && !vm.current.validMap) "MPXHZ6400A · Проверьте сигнал АЦП" else "MPXHZ6400A · АЦП GPIO0"
+                            false -> "Симуляция давления · ESP32"
+                            null -> "ESP32 · GPIO0"
+                        }, color = Muted, fontSize = 13.sp)
                     }
                 }
                 Box(Modifier.weight(1f).widthIn(max = 1100.dp).fillMaxWidth().padding(horizontal = 14.dp)) {
                     key(vm.ble) {
                         when {
-                            page == 2 -> Settings(vm, editor, change, choose)
+                            vm.ble && diagnostics -> Diagnostics(vm) { diagnostics = false }
+                            page == 2 -> Settings(vm, editor, change, choose) { diagnostics = true }
                             !vm.hasSample -> Text("Ожидание данных…", Modifier.align(Alignment.Center), color = Muted)
                             page == 0 -> Dashboard(vm, wide, change) { editor(-1) }
-                            else -> History(vm)
+                            else -> History(vm) { diagnostics = true }
                         }
                     }
                 }
@@ -100,8 +109,8 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                             if (vm.ble) disconnect()
                         }
                         val retry = vm.ble && !vm.hasSample && !vm.busy
-                        SourceOption("Симулятор ESP32 · BLE", if (retry) "Нажмите, чтобы повторить подключение."
-                            else "Напряжение с GPIO0, давление смоделировано. Только просмотр.", vm.ble) {
+                        SourceOption("ESP32 · BLE", if (retry) "Нажмите, чтобы повторить подключение."
+                            else "Вход GPIO0. На плате с прошивкой 0.4.0 доступен выбор: MPXHZ6400A или симуляция.", vm.ble) {
                             choosing = false
                             if (!vm.ble || retry) connect()
                         }
@@ -299,6 +308,12 @@ private fun lettering() = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 
 @Composable
 private fun Gauge(vm: BoostModel, modifier: Modifier) {
+    if (vm.ble && vm.mapConfig?.real == true && !vm.current.validMap) {
+        Box(modifier, contentAlignment = Alignment.Center) {
+            Text("Нет достоверных данных о давлении", color = Muted)
+        }
+        return
+    }
     val paint = remember { lettering() }
     val digits = remember { lettering().apply { typeface = Typeface.create("sans-serif", Typeface.BOLD) } }
     Canvas(modifier.semantics { contentDescription = "Давление ${decimal(vm.current.bar)} бар" }) {
@@ -363,7 +378,8 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
 }
 
 @Composable
-private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolean) -> Unit, choose: () -> Unit) {
+private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolean) -> Unit, choose: () -> Unit,
+                     diagnose: () -> Unit) {
     Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState())
         .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Настройки", color = White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
@@ -371,10 +387,11 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
             .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Источник данных", color = Muted, fontSize = 13.sp)
-                Text(if (vm.ble) "Симулятор ESP32 · BLE" else "Демо", color = White, fontWeight = FontWeight.Bold)
+                Text(if (vm.ble) "ESP32 · BLE" else "Демо", color = White, fontWeight = FontWeight.Bold)
             }
             Text("›", color = Fire, fontSize = 24.sp)
         }
+        if (vm.ble) MapSettings(vm, diagnose)
         Updates(vm)
         if (vm.ble) {
             if (!vm.hasSample && !vm.busy) Text("Нет данных. Чтобы повторить подключение, снова выберите BLE в разделе «Источник данных».", color = Muted)
@@ -401,13 +418,84 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
 }
 
 @Composable
+private fun MapSettings(vm: BoostModel, diagnose: () -> Unit) {
+    val config = vm.mapConfig
+    Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Датчик MPXHZ6400A", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        OutlinedButton(onClick = diagnose, modifier = Modifier.fillMaxWidth()) { Text("Диагностика и график") }
+        if (config == null) {
+            Text("Ожидаем настройки от платы. Если они не появятся, обновите прошивку до 0.4.0 или новее.",
+                color = Muted, fontSize = 14.sp)
+        } else key(config) {
+            var real by rememberSaveable { mutableStateOf(config.real) }
+            var supply by rememberSaveable { mutableStateOf(config.supplyMv.toString()) }
+            var ratio by rememberSaveable { mutableStateOf(config.ratioMilli.toString()) }
+            var offset by rememberSaveable { mutableStateOf(config.offsetMv.toString()) }
+            var atmosphere by rememberSaveable { mutableStateOf(config.atmosphereDeci.toString()) }
+            var filter by rememberSaveable { mutableStateOf(config.filterMs.toString()) }
+            var connected by remember(vm.hasSample) { mutableStateOf(false) }
+            SourceOption("Симуляция", "Давление моделирует ESP32.", !real) { real = false }
+            SourceOption("АЦП · GPIO0", "Давление по сигналу датчика.", real) { real = true }
+            Text("Не калибруйте датчик при неподключённом входе GPIO0: напряжение может меняться произвольно.",
+                color = Fire, fontSize = 14.sp)
+            if (real) {
+                Row(Modifier.fillMaxWidth().toggleable(connected, role = Role.Checkbox) { connected = it }
+                    .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(checked = connected, onCheckedChange = null)
+                    Text("Датчик подключён через делитель", Modifier.padding(start = 12.dp), color = White)
+                }
+            }
+            val editable = real && connected && vm.hasSample && !vm.busy
+            val a = MapNumber("Питание, мВ", supply, 4750..5250, editable) { supply = it }
+            val b = MapNumber("Делитель × 1000", ratio, 1000..4000, editable) { ratio = it }
+            val c = MapNumber("Смещение, мВ", offset, -500..500, editable) { offset = it }
+            val d = MapNumber("Атмосфера, 0.1 кПа", atmosphere, 700..1100, editable) { atmosphere = it }
+            val e = MapNumber("Фильтр, мс", filter, 0..2000, editable) { filter = it }
+            val draft = when {
+                !real -> if (!config.real) config else MapConfig(false, config.supplyMv, config.ratioMilli,
+                    config.offsetMv, config.atmosphereDeci, config.filterMs)
+                editable && a != null && b != null && c != null && d != null && e != null ->
+                    MapConfig(true, a, b, c, d, e)
+                else -> null
+            }
+            Button(onClick = {
+                if (draft != null && vm.mapConfig == config && vm.hasSample && !vm.busy) {
+                    connected = false
+                    vm.saveMap(draft)
+                }
+            }, enabled = vm.hasSample && !vm.busy && draft != null && draft != config,
+                modifier = Modifier.fillMaxWidth()) { Text("Сохранить на плате") }
+        }
+        if (vm.mapStatus.isNotBlank()) Text(vm.mapStatus, color = Ice, fontSize = 14.sp,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    }
+}
+
+@Composable
+private fun MapNumber(label: String, value: String, range: IntRange, enabled: Boolean,
+                      change: (String) -> Unit): Int? {
+    val parsed = value.toIntOrNull()?.takeIf { it in range }
+    OutlinedTextField(value = value, onValueChange = { input ->
+        if (input.length <= 5 && (if (range.first < 0) input.removePrefix("-") else input).all { it in '0'..'9' }) change(input)
+    }, modifier = Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        label = { Text(label) }, supportingText = { Text("${range.first}…${range.last}") },
+        trailingIcon = if (range.first < 0) ({
+            TextButton(enabled = enabled, onClick = { change(if (value.startsWith('-')) value.drop(1) else "-$value") }) {
+                Text("±", modifier = Modifier.semantics { contentDescription = "Сменить знак смещения" })
+            }
+        }) else null, isError = enabled && parsed == null)
+    return parsed
+}
+
+@Composable
 private fun Updates(vm: BoostModel) {
     val tag = vm.releaseTag
     val canFlash = vm.ble && vm.hasSample && !vm.busy
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.3.0", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.4.0", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }
@@ -439,13 +527,55 @@ private fun Updates(vm: BoostModel) {
 }
 
 @Composable
-private fun History(vm: BoostModel) {
+private fun Diagnostics(vm: BoostModel, back: () -> Unit) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Диагностика", Modifier.weight(1f), color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            TextButton(onClick = back) { Text("Назад") }
+        }
+        if (!vm.hasSample) {
+            Text("Ожидание данных от ESP32…", color = Muted)
+            return@Column
+        }
+        LiveInput(vm)
+        val s = vm.current
+        val config = vm.mapConfig
+        val valid = s.validMap && config != null
+        fun reading(value: Float, unit: String, available: Boolean = valid) =
+            if (available && value.isFinite()) String.format(Locale.US, "%.3f %s", value, unit) else "—"
+        Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("MPXHZ6400A", color = White, fontWeight = FontWeight.Bold)
+            DiagnosticRow("Расчётное напряжение датчика", reading(s.sensorVolts, "В", config != null), White)
+            DiagnosticRow("Абсолютное давление", reading(s.absoluteKpa, "кПа"), White)
+            DiagnosticRow("До фильтра · пунктир", reading(s.unfilteredBar, "бар"), Ice)
+            DiagnosticRow("После фильтра · линия", reading(s.filteredBar, "бар"), Fire)
+        }
+        when {
+            config == null -> Text("Нет настроек датчика. Дождитесь ответа платы или обновите прошивку.", color = Muted)
+            !valid -> Text("Нет достоверного сигнала датчика. Проверьте подключение и питание.", color = Fire)
+        }
+        if (config != null) PressureChart(vm, null, true, Modifier.fillMaxWidth().height(260.dp))
+        Text("Не калибруйте датчик при неподключённом входе GPIO0.", color = Muted, fontSize = 14.sp)
+    }
+}
+
+@Composable
+private fun DiagnosticRow(label: String, value: String, tint: Color) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(label, Modifier.weight(1f).padding(end = 8.dp), color = if (tint == White) Muted else tint, fontSize = 14.sp)
+        Text(value, color = tint, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun History(vm: BoostModel, diagnose: () -> Unit) {
     var frozen by rememberSaveable { mutableStateOf<FloatArray?>(null) }
     val trace = frozen
-    val paint = remember { lettering() }
     Column(Modifier.fillMaxSize().padding(bottom = 12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("История", Modifier.weight(1f), color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            if (vm.ble) TextButton(onClick = diagnose) { Text("АЦП") }
             TextButton(onClick = {
                 frozen = if (trace == null) {
                     val points = vm.history
@@ -457,16 +587,27 @@ private fun History(vm: BoostModel) {
             Text("Давление, бар", color = Fire, fontSize = 14.sp)
             Text("Цель, бар", color = Ice, fontSize = 14.sp)
         }
-        Canvas(Modifier.weight(1f).fillMaxWidth().plate().padding(12.dp)) {
+        PressureChart(vm, trace, false, Modifier.weight(1f).fillMaxWidth())
+    }
+}
+
+@Composable
+private fun PressureChart(vm: BoostModel, trace: FloatArray?, diagnostic: Boolean, modifier: Modifier) {
+    val paint = remember { lettering() }
+    Canvas(modifier.plate().padding(12.dp).semantics {
+        contentDescription = if (diagnostic) "Давление до и после фильтра, бар, за 20 секунд" else "Давление и цель за 20 секунд"
+    }) {
             val points = if (trace == null) vm.history else emptyList()
             val n = trace?.size?.div(2) ?: points.size
             val l = 34.dp.toPx(); val right = size.width - 14.dp.toPx()
             val top = 10.dp.toPx(); val bottom = size.height - 25.dp.toPx()
             if (bottom <= top || n == 0) return@Canvas
-            fun y(v: Float) = top + (bottom-top)*(2f-v)/3f
+            val high = if (diagnostic) 3.5f else 2f
+            val low = if (diagnostic) -1.5f else -1f
+            fun y(v: Float) = top + (bottom-top)*(high-v)/(high-low)
             paint.textSize = 12.dp.toPx(); paint.color = Muted.toArgb()
             paint.textAlign = Paint.Align.RIGHT
-            for (i in -2..4) {
+            for (i in (low*2).toInt()..(high*2).toInt()) {
                 if (i % 2 != 0 && bottom-top < 150.dp.toPx()) continue
                 val level = y(i / 2f)
                 drawLine(if (i == 0) Muted else Edge, Offset(l,level),Offset(right,level),1.dp.toPx())
@@ -480,15 +621,22 @@ private fun History(vm: BoostModel) {
             }
             for (series in 1 downTo 0) {
                 val path = Path()
+                var start = true
                 for (i in 0 until n) {
-                    val v = trace?.get(i*2+series) ?: if (series == 0) points[i].bar else points[i].target
+                    val v = trace?.get(i*2+series) ?: when {
+                        !diagnostic -> if (series == 0) points[i].bar else points[i].target
+                        !points[i].validMap -> Float.NaN
+                        series == 0 -> points[i].filteredBar
+                        else -> points[i].unfilteredBar
+                    }
+                    if (!v.isFinite()) { start = true; continue }
                     val x = right - (n-1-i)*(right-l)/400f
-                    if (i == 0) path.moveTo(x,y(v)) else path.lineTo(x,y(v))
+                    if (start) path.moveTo(x,y(v)) else path.lineTo(x,y(v))
+                    start = false
                 }
                 if (series == 1) drawPath(path,Ice,style = Stroke(1.6.dp.toPx(),
                     pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(),5.dp.toPx()))))
                 else drawPath(path,Fire,style = Stroke(2.5.dp.toPx(), join = StrokeJoin.Round))
             }
-        }
     }
 }

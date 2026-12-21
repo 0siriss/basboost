@@ -102,13 +102,36 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         private set
     var bleStatus by mutableStateOf("")
         private set
-    private val bench = BenchBle(app, onSample = { if (ble) record(it) }, onStatus = {
+    var mapConfig by mutableStateOf<MapConfig?>(null)
+        private set
+    var mapStatus by mutableStateOf("")
+        private set
+    private var filter = MapFilter()
+    private val bench = BenchBle(app, onSample = { sample ->
+        if (ble) record(mapConfig?.let { filter.apply(sample, it) } ?: sample)
+    }, onStatus = {
         bleStatus = it
         if (ble) hasSample = false
+    }, onConfig = { config ->
+        mapConfig = config
+        mapStatus = if (config == null) "Настройки недоступны. Нужна прошивка 0.4.0 или новее."
+            else "Настройки считаны с ESP32"
+        filter = MapFilter()
+        samples.clear()
+        peak = 0f
+        hasSample = false
     })
+
+    fun saveMap(config: MapConfig) {
+        if (busy || !ble || !hasSample) return
+        mapStatus = if (runCatching { bench.saveMap(config) }.getOrDefault(false))
+            "Сохранение и проверка…" else "Запись недоступна. Проверьте соединение и настройки."
+    }
 
     private fun switchSource(useBle: Boolean) {
         bench.stop()
+        mapConfig = null
+        mapStatus = ""
         ble = useBle
         hasSample = false
         samples.clear()

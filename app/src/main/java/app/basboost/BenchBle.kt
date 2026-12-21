@@ -17,7 +17,8 @@ import kotlinx.coroutines.withTimeout
 class BenchBle(
     context: Context,
     private val onSample: (Sample) -> Unit,
-    private val onStatus: (String) -> Unit
+    private val onStatus: (String) -> Unit,
+    private val onConfig: (MapConfig?) -> Unit
 ) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -35,10 +36,33 @@ class BenchBle(
     private val otaId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000003")
     private var replies: Channel<Int>? = null
     private var mtu = 23
+    private val mapId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000004")
+    private var mapPending = false
+    private var requested: MapConfig? = null
+    private val mapTimeout = Runnable { if (mapPending) fail("Нет ответа настроек MAP. Подключитесь снова.") }
+
+    @Suppress("DEPRECATION")
+    fun saveMap(config: MapConfig): Boolean {
+        val connection = gatt ?: return false
+        if (!subscribed || replies != null || mapPending || !config.valid()) return false
+        val c = connection.getService(serviceId)?.getCharacteristic(mapId) ?: return false
+        val ok = if (Build.VERSION.SDK_INT >= 33) {
+            connection.writeCharacteristic(c, config.encode(), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+        } else {
+            c.value = config.encode()
+            connection.writeCharacteristic(c)
+        }
+        if (ok) {
+            requested = config
+            mapPending = true
+            main.postDelayed(mapTimeout, 5000)
+        }
+        return ok
+    }
 
     @Suppress("DEPRECATION")
     suspend fun flash(bytes: ByteArray, progress: (Int) -> Unit) {
-        check(subscribed && replies == null) { "Нет соединения с платой" }
+        check(subscribed && replies == null && !mapPending) { "Нет соединения или идёт чтение настроек" }
         val connection = checkNotNull(gatt)
         val c = connection.getService(serviceId)?.getCharacteristic(otaId)
             ?: error("Сначала установите прошивку с OTA по USB")
@@ -156,6 +180,8 @@ class BenchBle(
         }
 
         override fun onCharacteristicWrite(connection: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = dispatch(connection) {
+            if (c.uuid == mapId && mapPending && (status != 0 || !connection.readCharacteristic(c)))
+                fail("Не удалось подтвердить запись MAP. Подключитесь снова.")
             if (c.uuid == otaId) replies?.trySend(if (status == 0) 0 else -1)
         }
 
@@ -165,6 +191,14 @@ class BenchBle(
         }
 
         override fun onCharacteristicRead(connection: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) = dispatch(connection) {
+            if (c.uuid == mapId && mapPending) {
+                main.removeCallbacks(mapTimeout)
+                mapPending = false
+                val config = if (status == 0) MapConfig.decode(value) else null
+                if (requested != null && requested != config) fail("Настройки MAP не сохранены. Подключитесь снова.")
+                else onConfig(config)
+                requested = null
+            }
             if (c.uuid == otaId) replies?.trySend(if (status == 0) value.singleOrNull()?.toInt() ?: -1 else -1)
         }
         private fun dispatch(connection: BluetoothGatt, action: () -> Unit) {
@@ -214,6 +248,9 @@ class BenchBle(
                     fail("Ошибка подписки BLE ($status). Запустите снова.")
                 } else {
                     subscribed = true
+                    val config = connection.getService(serviceId)?.getCharacteristic(mapId)
+                    mapPending = config != null && connection.readCharacteristic(config)
+                    if (mapPending) main.postDelayed(mapTimeout, 5000) else onConfig(null)
                     armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
                     onStatus("BLE подключён, ожидание телеметрии…")
                 }
@@ -276,6 +313,9 @@ class BenchBle(
     }
 
     private fun cleanup() {
+        main.removeCallbacks(mapTimeout)
+        mapPending = false
+        requested = null
         replies?.close(IllegalStateException("Соединение с ESP32 прервано"))
         replies = null
         mtu = 23

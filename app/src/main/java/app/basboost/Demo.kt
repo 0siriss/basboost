@@ -2,7 +2,9 @@ package app.basboost
 
 import kotlin.math.sin
 
-data class Sample(val bar: Float, val duty: Int, val volts: Float, val target: Float, val raw: Int = 0)
+data class Sample(val bar: Float, val duty: Int, val volts: Float, val target: Float, val raw: Int = 0,
+    val sensorVolts: Float = 0f, val absoluteKpa: Float = 0f, val unfilteredBar: Float = 0f,
+    val filteredBar: Float = 0f, val validMap: Boolean = false)
 
 fun validTarget(value: Int) = value in 50..150 && value % 5 == 0
 
