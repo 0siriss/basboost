@@ -1,0 +1,494 @@
+package app.basboost
+
+import android.graphics.Paint
+import android.graphics.Typeface
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import java.util.Locale
+import kotlin.math.*
+
+private val Ink = Color(0xff0d0f12)
+private val Plate = Color(0xff1a1e23)
+private val Edge = Color(0xff32373d)
+private val Muted = Color(0xffaeb7c1)
+private val White = Color(0xfff6f7fa)
+private val Fire = Color(0xffff802c)
+private val Ice = Color(0xff82e2e0)
+private val Shape = RoundedCornerShape(16.dp)
+private val Scheme = darkColorScheme(primary = Fire, onPrimary = Ink, background = Ink,
+    surface = Plate, onSurface = White, onSurfaceVariant = Muted, surfaceContainerHigh = Plate)
+private fun decimal(value: Float) = String.format(Locale.US, "%.2f", if (abs(value) < .005f) 0f else value)
+private fun bars(hundredths: Int) = "${decimal(hundredths / 100f)} бар"
+private fun mode(boost: Boolean) = if (boost) "BOOST" else "BASE"
+private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, Shape)
+
+@Composable
+fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    var choosing by rememberSaveable { mutableStateOf(false) }
+    val choose = { choosing = true }
+    // -1 edits the BOOST target; non-negative indices edit stored presets.
+    var edit by rememberSaveable(vm.ble) { mutableIntStateOf(-2) }
+    var draft by rememberSaveable { mutableIntStateOf(100) }
+    var pending by rememberSaveable(vm.ble) { mutableStateOf<Boolean?>(null) }
+    val change: (Int, Boolean) -> Unit = { value, boost -> draft = value; pending = boost }
+    val editor: (Int) -> Unit = { index ->
+        draft = if (index < 0) vm.target else vm.presets[index]
+        edit = index
+    }
+    BackHandler(page != 0) { page = 0 }
+    MaterialTheme(colorScheme = Scheme) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
+            val wide = maxWidth > maxHeight && maxWidth >= 540.dp
+            val nav: @Composable () -> Unit = { Navigation(page, wide) { page = it } }
+            Column(Modifier.fillMaxSize().widthIn(max = 1100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Brand()
+                    if (wide) Box(Modifier.weight(1f).padding(start = 12.dp)) { nav() }
+                    else Spacer(Modifier.weight(1f))
+                    val tint = if (vm.ble) Ice else Fire
+                    Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button,
+                        onClickLabel = "Выбрать источник данных", onClick = choose), contentAlignment = Alignment.Center) {
+                        Text(if (vm.ble) "BLE ▾" else "ДЕМО ▾", color = tint, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                            letterSpacing = 1.sp, modifier = Modifier.background(tint.copy(alpha = .11f), RoundedCornerShape(7.dp))
+                                .padding(horizontal = 9.dp, vertical = 5.dp))
+                    }
+                }
+                if (vm.ble) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp)) {
+                        Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        Text("Давление моделирует ESP32 · Только просмотр", color = Muted, fontSize = 13.sp)
+                    }
+                }
+                Box(Modifier.weight(1f).widthIn(max = 1100.dp).fillMaxWidth().padding(horizontal = 14.dp)) {
+                    key(vm.ble) {
+                        when {
+                            page == 2 -> Settings(vm, editor, change, choose)
+                            !vm.hasSample -> Text("Ожидание данных…", Modifier.align(Alignment.Center), color = Muted)
+                            page == 0 -> Dashboard(vm, wide, change) { editor(-1) }
+                            else -> History(vm)
+                        }
+                    }
+                }
+                if (!wide) nav()
+            }
+        }
+        if (choosing) {
+            AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Источник данных") },
+                text = {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        SourceOption("Демо", "Данные моделируются в приложении", !vm.ble) {
+                            choosing = false
+                            if (vm.ble) disconnect()
+                        }
+                        val retry = vm.ble && !vm.hasSample && !vm.busy
+                        SourceOption("Симулятор ESP32 · BLE", if (retry) "Нажмите, чтобы повторить подключение."
+                            else "Напряжение с GPIO0, давление смоделировано. Только просмотр.", vm.ble) {
+                            choosing = false
+                            if (!vm.ble || retry) connect()
+                        }
+                    }
+                }, confirmButton = { TextButton(onClick = { choosing = false }) { Text("Закрыть") } })
+        }
+        if (!vm.ble && edit >= -1) {
+            val slot = edit
+            AlertDialog(onDismissRequest = { edit = -2 }, title = {
+                Text(if (slot < 0) "Цель BOOST" else "Пресет ${slot + 1}")
+            }, text = {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween) {
+                        Step("−", "Уменьшить", draft > 50) { draft = max(50, draft - 5) }
+                        Text(bars(draft), color = White, fontSize = 23.sp, fontWeight = FontWeight.Bold)
+                        Step("+", "Увеличить", draft < 150) { draft = min(150, draft + 5) }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    Text("0.50–1.50 бар · шаг 0.05")
+                    if (slot < 0 && !vm.enabled) Text("Режим BASE не изменится.")
+                }
+            }, dismissButton = { TextButton(onClick = { edit = -2 }) { Text("Отмена") } },
+                confirmButton = { Button(onClick = {
+                    if (slot < 0) vm.applyTarget(draft, vm.enabled) else vm.savePreset(slot, draft)
+                    edit = -2
+                }) { Text(if (slot < 0) "Подтвердить" else "Сохранить") } })
+        }
+        if (!vm.ble) pending?.let { boost ->
+            AlertDialog(onDismissRequest = { pending = null }, title = { Text("Применить ${mode(boost)}?") },
+                text = { Text("Цель в демо: ${bars(if (boost) draft else 50)}.") },
+                confirmButton = { Button(onClick = {
+                    vm.applyTarget(draft, boost); pending = null
+                }) { Text("Подтвердить") } },
+                dismissButton = { TextButton(onClick = { pending = null }) { Text("Отмена") } })
+        }
+    }
+}
+
+@Composable
+private fun SourceOption(title: String, detail: String, active: Boolean, click: () -> Unit) {
+    Row(Modifier.fillMaxWidth().semantics { selected = active }.clickable(role = Role.RadioButton, onClick = click)
+        .padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        RadioButton(selected = active, onClick = null)
+        Column(Modifier.padding(start = 12.dp)) {
+            Text(title, color = White, fontWeight = FontWeight.Bold)
+            Text(detail, color = Muted, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun Step(sign: String, description: String, active: Boolean, click: () -> Unit) {
+    FilledTonalIconButton(onClick = click, enabled = active, modifier = Modifier.size(48.dp)
+        .semantics { contentDescription = description }, colors = IconButtonDefaults.filledTonalIconButtonColors(
+            containerColor = Edge, contentColor = Fire)) { Text(sign, fontSize = 24.sp) }
+}
+
+@Composable
+private fun Brand() {
+    Canvas(Modifier.size(24.dp, 18.dp)) {
+        repeat(3) { i ->
+            val x = size.width * (.08f + .29f * i)
+            drawLine(Fire.copy(alpha = .35f + .32f * i), Offset(x, size.height),
+                Offset(x + size.width * .26f, 0f), size.width * .17f)
+        }
+    }
+    Spacer(Modifier.width(5.dp))
+    Text("Bas", color = White, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, fontSize = 22.sp)
+    Text("Boost", color = Fire, fontWeight = FontWeight.Black, fontStyle = FontStyle.Italic, fontSize = 22.sp)
+}
+
+@Composable
+private fun Navigation(page: Int, wide: Boolean, select: (Int) -> Unit) {
+    Row(Modifier.fillMaxWidth().background(if (wide) Ink else Plate)) {
+        listOf("Панель", "График", "Настройки").forEachIndexed { index, name ->
+            val tint = if (page == index) Fire else Muted
+            Column(Modifier.weight(1f).heightIn(min = if (wide) 54.dp else 64.dp)
+                .semantics { selected = page == index }.clickable(role = Role.Tab) { select(index) },
+                verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                Canvas(Modifier.size(21.dp)) {
+                    val s = size.width
+                    val pen = 2.dp.toPx()
+                    fun line(x: Float, y: Float, a: Float, b: Float) = drawLine(tint,
+                        Offset(s*x, s*y), Offset(s*a, s*b), pen, StrokeCap.Round)
+                    when (index) {
+                        0 -> {
+                            drawArc(tint, 145f, 250f, false, Offset(s*.06f,s*.1f), Size(s*.88f,s*.88f),
+                                style = Stroke(pen, cap = StrokeCap.Round))
+                            line(.47f,.6f,.68f,.36f)
+                            drawCircle(tint,s*.09f,Offset(s*.47f,s*.6f))
+                        }
+                        1 -> { line(.05f,.75f,.36f,.42f); line(.36f,.42f,.6f,.59f); line(.6f,.59f,.95f,.18f) }
+                        else -> repeat(3) { i ->
+                            val y = .18f + i*.32f
+                            line(.08f,y,.92f,y)
+                            drawCircle(tint,s*.12f,Offset(s * (if (i == 1) .34f else .68f),s*y))
+                        }
+                    }
+                }
+                Text(name, color = tint, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+@Composable
+private fun Dashboard(vm: BoostModel, wide: Boolean, change: (Int, Boolean) -> Unit, editor: () -> Unit) {
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val height = maxHeight
+        if (wide) {
+            Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Gauge(vm, Modifier.weight(1.1f).fillMaxHeight())
+                Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                    if (vm.ble) LiveInput(vm)
+                    Controls(vm, change, editor)
+                }
+            }
+        } else {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                if (vm.ble) LiveInput(vm)
+                val controlsHeight = if (vm.ble) 180.dp else 224.dp
+                Gauge(vm, Modifier.fillMaxWidth().height((height - controlsHeight).coerceAtLeast(235.dp)))
+                Controls(vm, change, editor)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveInput(vm: BoostModel) {
+    val sample = vm.current
+    Row(Modifier.widthIn(max = 540.dp).fillMaxWidth().plate().heightIn(min = 88.dp)
+        .padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Вход GPIO0 · в реальном времени", color = Muted, fontSize = 13.sp)
+            Text(String.format(Locale.US, "%.3f В", sample.volts), color = Ice,
+                fontSize = 30.sp, fontWeight = FontWeight.Bold)
+        }
+        Column(horizontalAlignment = Alignment.End) {
+            Text("АЦП", color = Muted, fontSize = 13.sp)
+            Text("${sample.raw} / 4095", color = White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+private fun Controls(vm: BoostModel, change: (Int, Boolean) -> Unit, editor: () -> Unit) {
+    Column(Modifier.widthIn(max = 540.dp).fillMaxWidth().padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Stats(vm)
+        if (vm.ble) return@Column
+        Row(Modifier.fillMaxWidth().plate().padding(4.dp)) {
+            listOf(false, true).forEach { boost ->
+                val active = vm.enabled == boost
+                Box(Modifier.weight(1f).clip(RoundedCornerShape(12.dp)).background(if (active) Fire else Plate)
+                    .semantics { selected = active }.clickable(role = Role.RadioButton) {
+                        if (!active) change(vm.target, boost)
+                    }.heightIn(min = 48.dp), contentAlignment = Alignment.Center) {
+                    Text(mode(boost), color = if (active) Ink else Muted, fontWeight = FontWeight.Black,
+                        fontStyle = FontStyle.Italic, letterSpacing = 1.sp)
+                }
+            }
+        }
+        Row(Modifier.fillMaxWidth().plate().clickable(role = Role.Button, onClick = editor)
+            .heightIn(min = 56.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Цель BOOST", Modifier.weight(1f), color = White, fontSize = 15.sp)
+            Text(bars(vm.target), color = Fire, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("  ›", color = Fire, fontSize = 24.sp)
+        }
+    }
+}
+
+@Composable
+private fun Stats(vm: BoostModel) {
+    Row(Modifier.fillMaxWidth().plate().heightIn(min = 72.dp), verticalAlignment = Alignment.CenterVertically) {
+        val sample = vm.current
+        listOf("ПИК · бар" to decimal(vm.peak), "DUTY · %" to sample.duty.toString(),
+            "ЦЕЛЬ · бар" to decimal(sample.target)).forEachIndexed { i, (title, value) ->
+            if (i > 0) Spacer(Modifier.size(1.dp, 34.dp).background(Edge))
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(title, color = Muted, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                Text(value, color = if (i == 2) Ice else White, fontWeight = FontWeight.Bold, fontSize = 23.sp)
+            }
+        }
+    }
+}
+
+private fun lettering() = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    textAlign = Paint.Align.CENTER
+    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+}
+
+@Composable
+private fun Gauge(vm: BoostModel, modifier: Modifier) {
+    val paint = remember { lettering() }
+    val digits = remember { lettering().apply { typeface = Typeface.create("sans-serif", Typeface.BOLD) } }
+    Canvas(modifier.semantics { contentDescription = "Давление ${decimal(vm.current.bar)} бар" }) {
+        val sample = vm.current
+        val r = min(size.width * .468f, size.height * .523f)
+        val hub = Offset(center.x, center.y + r * .105f)
+        // Keep the entire needle sweep clear of the lower digital readout.
+        val start = 161f
+        val sweep = 218f
+        fun angle(v: Float) = start + sweep * ((v + 1f) / 3f).coerceIn(0f, 1f)
+        fun at(deg: Float, radius: Float): Offset {
+            val a = Math.toRadians(deg.toDouble())
+            return hub + Offset(cos(a).toFloat(), sin(a).toFloat()) * (radius * r)
+        }
+        fun ring(radius: Float, start: Float, sweep: Float, width: Float, tint: Color) {
+            val d = r * radius
+            drawArc(tint, start, sweep, false, hub - Offset(d,d), Size(d*2,d*2), style = Stroke(width*r))
+        }
+        val needle = angle(sample.bar)
+        drawCircle(Brush.radialGradient(listOf(Plate, Ink), hub, r), r, hub)
+        ring(1.015f, start, sweep, .006f, Edge)
+        repeat(90) { i ->
+            val a = start + i * sweep / 90
+            ring(.94f, a, 1.82f, .096f, when {
+                a < needle -> Fire
+                a >= angle(1.5f) -> Color(0xff65372a)
+                else -> Edge
+            })
+        }
+        for (i in 0..60) {
+            val a = angle(i / 20f - 1f)
+            val major = i % 10 == 0
+            drawLine(if (major) White else Muted, at(a,.86f), at(a, when {
+                major -> .79f; i % 2 == 0 -> .816f; else -> .837f
+            }), if (major) .014f*r else .006f*r)
+            if (major) {
+                val p = at(a,.678f)
+                paint.textSize = r * .093f
+                paint.color = White.toArgb()
+                val label = if (i % 20 == 0) (i / 20 - 1).toString() else (i / 20f - 1f).toString()
+                drawContext.canvas.nativeCanvas.drawText(label,p.x,p.y + paint.textSize*.35f,paint)
+            }
+        }
+        val goal = angle(sample.target)
+        drawPath(Path().apply {
+            val tip = at(goal,.863f); val left = at(goal-3f,1.04f); val right = at(goal+3f,1.04f)
+            moveTo(tip.x,tip.y); lineTo(left.x,left.y); lineTo(right.x,right.y); close()
+        }, Ice)
+        drawLine(Ink, at(needle,-.09f), at(needle,.825f), r*.04f)
+        drawPath(Path().apply {
+            val tip = at(needle,.875f); val left = at(needle-90,.032f); val right = at(needle+90,.032f)
+            moveTo(tip.x,tip.y); lineTo(left.x,left.y); lineTo(right.x,right.y); close()
+        }, Fire)
+        drawCircle(Edge, r*.096f, hub)
+        drawCircle(Ink, r*.073f, hub)
+        drawCircle(Fire, r*.036f, hub)
+        digits.color = White.toArgb(); digits.textSize = r*.39f
+        drawContext.canvas.nativeCanvas.drawText(decimal(sample.bar),hub.x,hub.y+r*.49f,digits)
+        paint.color = Muted.toArgb(); paint.textSize = r*.097f
+        drawContext.canvas.nativeCanvas.drawText("бар",hub.x,hub.y+r*.663f,paint)
+    }
+}
+
+@Composable
+private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolean) -> Unit, choose: () -> Unit) {
+    Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+        .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Настройки", color = White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth().plate().clickable(role = Role.Button, onClick = choose)
+            .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Источник данных", color = Muted, fontSize = 13.sp)
+                Text(if (vm.ble) "Симулятор ESP32 · BLE" else "Демо", color = White, fontWeight = FontWeight.Bold)
+            }
+            Text("›", color = Fire, fontSize = 24.sp)
+        }
+        Updates(vm)
+        if (vm.ble) {
+            if (!vm.hasSample && !vm.busy) Text("Нет данных. Чтобы повторить подключение, снова выберите BLE в разделе «Источник данных».", color = Muted)
+            return@Column
+        }
+        Text("В BASE цель всегда 0.50 бар. Выбор пресета после подтверждения включает BOOST.", color = Muted)
+        vm.presets.forEachIndexed { i, value ->
+            Row(Modifier.fillMaxWidth().plate().padding(end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).clickable(role = Role.Button, onClickLabel = "Применить пресет") {
+                    change(value, true)
+                }.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                    Text("Пресет ${i + 1}", color = Muted, fontSize = 13.sp)
+                    Text("${bars(value)}  ›", color = Fire, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                }
+                TextButton(onClick = { editor(i) }) { Text("Изменить") }
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("Пик: ${decimal(vm.peak)} бар", Modifier.weight(1f), color = White)
+            TextButton(onClick = vm::resetPeak) { Text("Сбросить пик") }
+        }
+        Text("Данные моделируются в приложении. Пресеты сохраняются на устройстве.", color = Muted, fontSize = 14.sp)
+    }
+}
+
+@Composable
+private fun Updates(vm: BoostModel) {
+    val tag = vm.releaseTag
+    val canFlash = vm.ble && vm.hasSample && !vm.busy
+    var confirm by remember(tag, canFlash) { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text("Приложение BasBoost 0.3.0", color = Muted, fontSize = 14.sp)
+        OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+            Text("Проверить обновления на GitHub")
+        }
+        if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (vm.updateStatus.isNotBlank()) Text(vm.updateStatus, color = Ice, fontSize = 14.sp,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (tag != null) {
+            Text("Релиз $tag", color = White, fontWeight = FontWeight.Bold)
+            Button(onClick = { vm.downloadApk() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+                Text("Установить APK")
+            }
+            Text("Первую прошивку с поддержкой OTA нужно установить через USB. Для обновления по BLE дождитесь данных от платы.",
+                color = Muted, fontSize = 14.sp)
+            OutlinedButton(onClick = { confirm = true }, enabled = canFlash, modifier = Modifier.fillMaxWidth()) {
+                Text("Обновить прошивку по BLE")
+            }
+        }
+    }
+    if (confirm && canFlash && tag != null) {
+        AlertDialog(onDismissRequest = { confirm = false }, title = { Text("Обновить прошивку ESP32 до $tag?") },
+            text = { Text("Только на стенде, без клапана. Удерживайте BOOT на работающей плате до начала передачи, затем отпустите. Не отключайте питание до перезапуска.",
+                modifier = Modifier.verticalScroll(rememberScrollState())) },
+            dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
+            confirmButton = { Button(onClick = {
+                confirm = false
+                if (vm.ble && vm.hasSample && !vm.busy && vm.releaseTag == tag) vm.flashFirmware()
+            }) { Text("Подтверждаю, обновить") } })
+    }
+}
+
+@Composable
+private fun History(vm: BoostModel) {
+    var frozen by rememberSaveable { mutableStateOf<FloatArray?>(null) }
+    val trace = frozen
+    val paint = remember { lettering() }
+    Column(Modifier.fillMaxSize().padding(bottom = 12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text("История", Modifier.weight(1f), color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+            TextButton(onClick = {
+                frozen = if (trace == null) {
+                    val points = vm.history
+                    FloatArray(points.size * 2) { i -> if (i % 2 == 0) points[i/2].bar else points[i/2].target }
+                } else null
+            }) { Text(if (trace == null) "Ⅱ  Пауза" else "▶  Продолжить") }
+        }
+        Row(Modifier.fillMaxWidth().padding(bottom = 10.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text("Давление, бар", color = Fire, fontSize = 14.sp)
+            Text("Цель, бар", color = Ice, fontSize = 14.sp)
+        }
+        Canvas(Modifier.weight(1f).fillMaxWidth().plate().padding(12.dp)) {
+            val points = if (trace == null) vm.history else emptyList()
+            val n = trace?.size?.div(2) ?: points.size
+            val l = 34.dp.toPx(); val right = size.width - 14.dp.toPx()
+            val top = 10.dp.toPx(); val bottom = size.height - 25.dp.toPx()
+            if (bottom <= top || n == 0) return@Canvas
+            fun y(v: Float) = top + (bottom-top)*(2f-v)/3f
+            paint.textSize = 12.dp.toPx(); paint.color = Muted.toArgb()
+            paint.textAlign = Paint.Align.RIGHT
+            for (i in -2..4) {
+                if (i % 2 != 0 && bottom-top < 150.dp.toPx()) continue
+                val level = y(i / 2f)
+                drawLine(if (i == 0) Muted else Edge, Offset(l,level),Offset(right,level),1.dp.toPx())
+                drawContext.canvas.nativeCanvas.drawText((i/2f).toString(),l-7.dp.toPx(),level+paint.textSize*.34f,paint)
+            }
+            paint.textAlign = Paint.Align.CENTER
+            for (i in 0..4) {
+                val x = l + i*(right-l)/4f
+                drawLine(Edge,Offset(x,top),Offset(x,bottom),1.dp.toPx())
+                drawContext.canvas.nativeCanvas.drawText("${i*5-20} с",x,size.height-3.dp.toPx(),paint)
+            }
+            for (series in 1 downTo 0) {
+                val path = Path()
+                for (i in 0 until n) {
+                    val v = trace?.get(i*2+series) ?: if (series == 0) points[i].bar else points[i].target
+                    val x = right - (n-1-i)*(right-l)/400f
+                    if (i == 0) path.moveTo(x,y(v)) else path.lineTo(x,y(v))
+                }
+                if (series == 1) drawPath(path,Ice,style = Stroke(1.6.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(),5.dp.toPx()))))
+                else drawPath(path,Fire,style = Stroke(2.5.dp.toPx(), join = StrokeJoin.Round))
+            }
+        }
+    }
+}

@@ -1,0 +1,1 @@
+#define BASBOOST_VERSION 3
