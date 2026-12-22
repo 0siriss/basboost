@@ -1,0 +1,25 @@
+package app.basboost
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class ServiceTest {
+    @Test fun packetLimits() {
+        assertArrayEquals(byteArrayOf(1,25,10,-1), servicePacket(1,25,10,255))
+        assertArrayEquals(byteArrayOf(2,-106,0,0), servicePacket(2,150,0,0))
+        for ((a,b) in listOf(9 to 5,41 to 5,10 to 4,25 to 41)) {
+            assertThrows(IllegalArgumentException::class.java) { servicePacket(1,a,b,1) }
+        }
+        assertThrows(IllegalArgumentException::class.java) { servicePacket(2,151,0,1) }
+    }
+    @Test fun realInputEvenWhenInvalid() {
+        val filter = MapFilter()
+        val s = filter.apply(Sample(.5f,0,0f,.5f), MapConfig(real=true))
+        assertFalse(s.validMap)
+        assertEquals(-.978f, s.bar, .002f)
+        assertNull(ServiceState.decode(ByteArray(12)))
+        val frame = ByteArray(10) + byteArrayOf(-77,1,2,17,0,-1)
+        assertEquals(43.5f, decodeDieC(frame))
+        assertEquals(ServiceState(2,17,0,255), ServiceState.decode(frame))
+    }
+}

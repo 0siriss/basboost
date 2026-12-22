@@ -140,12 +140,15 @@ public:
     }
     bool ready() const { return !stalled.load() && worker != nullptr; }
     bool paused() const { return streaming.load() && ready(); }
+    bool updating() const { return result == 1 || result == 2; }
+    void (*beforeStart)() = nullptr;
     void attachFast(BLECharacteristic *c) { fast = c; fast->setCallbacks(this); }
     void disconnect() { cancel = true; }
     void onWrite(BLECharacteristic *c) override {
         if (!ready()) return;
         fastPacket = c == fast;
         size_t n = c->getLength();
+        if (!fastPacket && n == 1 && c->getData()[0] == 1 && beforeStart) beforeStart();
         if (!n || n > sizeof(packet)) { packet[0] = 0; packetSize = 1; }
         else { memcpy(packet, c->getData(), n); packetSize = n; }
         xTaskNotifyGive(worker);

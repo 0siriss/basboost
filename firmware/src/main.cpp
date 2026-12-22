@@ -15,13 +15,14 @@ BLECharacteristic *telemetry;
 std::atomic<bool> restartAdvertising{false};
 std::atomic<bool> connected{false};
 BenchOta ota;
+void stopService();
 
 class Callbacks : public BLEServerCallbacks {
     void onConnect(BLEServer *) override { connected = true; }
-    void onDisconnect(BLEServer *) override { ota.disconnect(); connected = false; restartAdvertising = true; }
+    void onDisconnect(BLEServer *) override { connected = false; stopService(); ota.disconnect(); restartAdvertising = true; }
 };
 struct MapSettings {
-    uint8_t format = 1, real = 0;
+    uint8_t format = 1, real = 1;
     uint16_t supply = 5000, ratio = 2000;
     int16_t offset = 0;
     uint16_t atmosphere = 1013, filter = 150;
@@ -35,6 +36,7 @@ static_assert(sizeof(MapSettings) == 12, "settings format");
 class MapStore : public BLECharacteristicCallbacks {
     Preferences prefs;
     MapSettings active;
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     bool ready = false;
 public:
     void begin() {
@@ -42,6 +44,13 @@ public:
         MapSettings saved;
         if (ready && prefs.getBytesLength("map") == sizeof(saved) &&
             prefs.getBytes("map", &saved, sizeof(saved)) == sizeof(saved) && saved.valid()) active = saved;
+        active.real = 1;
+    }
+    MapSettings snapshot() {
+        portENTER_CRITICAL(&mux);
+        auto copy = active;
+        portEXIT_CRITICAL(&mux);
+        return copy;
     }
     void onRead(BLECharacteristic *c) override {
         c->setValue(reinterpret_cast<uint8_t*>(&active), sizeof(active));
@@ -51,20 +60,28 @@ public:
         MapSettings next;
         if (!ready || data.size() != sizeof(next)) return;
         memcpy(&next, data.data(), sizeof(next));
+        next.real = 1;
+        stopService();
         if (next.valid() && memcmp(&active, &next, sizeof(next)) &&
-            prefs.putBytes("map", &next, sizeof(next)) == sizeof(next)) active = next;
+            prefs.putBytes("map", &next, sizeof(next)) == sizeof(next)) {
+            portENTER_CRITICAL(&mux);
+            active = next;
+            portEXIT_CRITICAL(&mux);
+        }
     }
 } mapStore;
 Callbacks callbacks;
 
 // First 10 bytes retain the original layout. INT16_MIN means no reading.
 struct Frame {
-    int16_t demoPressure;
-    uint16_t demoDuty, millivolts;
-    uint16_t demoTarget, raw;
+    int16_t pressure;
+    uint16_t duty, millivolts;
+    uint16_t target, raw;
     int16_t dieDeciC;
+    uint8_t mode, calculated, reason, sequence;
 };
-static_assert(sizeof(Frame) == 12, "BLE frame size");
+static_assert(sizeof(Frame) == 16, "BLE frame size");
+#include "service.h"
 
 int16_t dieTemperature() {
     static int16_t cached = INT16_MIN;
@@ -96,6 +113,8 @@ int16_t dieTemperature() {
 void setup() {
     Serial.begin(115200);
     pinMode(9, INPUT_PULLUP);
+    serviceControl.begin();
+    ota.beforeStart = stopService;
     mapStore.begin();
     ota.begin();
     analogReadResolution(12);
@@ -115,6 +134,8 @@ void setup() {
     config->setCallbacks(&mapStore);
     ota.attachFast(service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000005",
         BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_READ));
+    service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000006",
+        BLECharacteristic::PROPERTY_WRITE)->setCallbacks(&serviceControl);
     service->start();
     auto advertising = BLEDevice::getAdvertising();
     advertising->addServiceUUID(serviceId);
@@ -136,15 +157,11 @@ void loop() {
         }
         delay(200); return;
     }
-    const uint32_t t = millis() % 12000;
-    const int load = t < 2000 ? 0 : t < 5000 ? (t - 2000) / 30 :
-                     t < 8000 ? 100 : t < 9000 ? (9000 - t) / 10 : 0;
     Frame frame{};
-    frame.demoPressure = -56 + load * 106 / 100;
-    frame.demoTarget = 50;
     frame.raw = analogRead(inputPin);
     frame.millivolts = analogReadMilliVolts(inputPin);
     frame.dieDeciC = dieTemperature();
+    serviceControl.sample(frame, mapStore.snapshot());
     telemetry->setValue(reinterpret_cast<uint8_t *>(&frame), sizeof(frame));
     telemetry->notify();
     static uint32_t lastPrint = 0;

@@ -57,6 +57,10 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
 
     private fun update(message: String, block: suspend () -> Unit) {
         if (busy) return
+        if (testActive || autoActive || pendingSequence != null) {
+            updateStatus = "Сначала остановите сервисный режим"
+            return
+        }
         busy = true
         updateStatus = message
         viewModelScope.launch {
@@ -119,20 +123,72 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         private set
     var rssiDbm by mutableStateOf<Int?>(null)
         private set
+    var controlAvailable by mutableStateOf(false)
+        private set
+    var controlStatus by mutableStateOf("")
+        private set
+    var testActive by mutableStateOf(false)
+        private set
+    var autoActive by mutableStateOf(false)
+        private set
+    var calculatedDuty by mutableIntStateOf(0)
+        private set
+    var controlTarget by mutableIntStateOf(50)
+        private set
+    private var sequence = 0
+    private var pendingSequence: Int? = null
+    private var lastFrame = 0L
+    private fun serviceFrame(state: ServiceState?) {
+        lastFrame = android.os.SystemClock.elapsedRealtime()
+        controlAvailable = state != null
+        testActive = state?.mode == 1
+        autoActive = state?.mode == 2
+        calculatedDuty = state?.calculated ?: 0
+        if (state == null) {
+            controlStatus = "Нужна прошивка 0.7.0 и новое подключение BLE"
+            return
+        }
+        sequence = state.sequence
+        if (pendingSequence == state.sequence || state.reason != 0 && pendingSequence == null) {
+            pendingSequence = null
+            controlStatus = when (state.reason) {
+                1 -> "Отпустите BOOT и зажмите снова перед тестом"
+                2 -> "Тест завершён. Выход выключен"
+                3 -> "Команда отклонена платой"
+                4 -> "Расчёт остановлен: сигнал вне диапазона"
+                else -> when (state.mode) {
+                    1 -> "Идёт тест. Отпустите BOOT для остановки"
+                    2 -> "Расчёт на ESP32. Выход выключен"
+                    else -> "Выход выключен"
+                }
+            }
+        }
+    }
+
     private val bench = BenchBle(app, onSample = { sample ->
-        if (ble) record(mapConfig?.let { filter.apply(sample, it) } ?: sample)
-    }, onStatus = {
+        if (ble) {
+            val measured = filter.apply(sample, mapConfig ?: MapConfig(real = true))
+            if (autoActive) controlTarget = Math.round(sample.target * 100)
+            record(if (autoActive) measured else measured.copy(target = 0f))
+        }
+    }, onService = ::serviceFrame, onStatus = {
         bleStatus = it
         if (ble) hasSample = false
     }, onRssi = { rssiDbm = it }, onTemperature = { value ->
         dieC = value
         if (value != null) peakDieC = maxOf(peakDieC ?: value, value)
     }, onReset = {
+        pendingSequence = null
+        controlAvailable = false
+        controlStatus = ""
+        testActive = false
+        autoActive = false
+        calculatedDuty = 0
         dieC = null
         peakDieC = null
         rssiDbm = null
     }, onConfig = { config ->
-        mapConfig = config
+        mapConfig = config?.copy(real = true)
         mapStatus = if (config == null) "Настройки недоступны. Нужна прошивка 0.4.0 или новее."
             else "Настройки считаны с ESP32"
         filter = MapFilter()
@@ -142,9 +198,34 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     })
 
     fun saveMap(config: MapConfig) {
-        if (busy || !ble || !hasSample) return
+        if (busy || !ble || !hasSample || testActive || autoActive || pendingSequence != null) return
         mapStatus = if (runCatching { bench.saveMap(config) }.getOrDefault(false))
             "Сохранение и проверка…" else "Запись недоступна. Проверьте соединение и настройки."
+    }
+
+    fun startTest(hz: Int, duty: Int) = sendControl(1, hz, duty)
+    fun startAuto(target: Int) = sendControl(2, target, 0)
+    fun stopControl() = sendControl(0, 0, 0)
+
+    private fun sendControl(mode: Int, a: Int, b: Int) {
+        if (mode != 0 && (busy || !controlAvailable || !hasSample || pendingSequence != null ||
+                android.os.SystemClock.elapsedRealtime() - lastFrame > 500 || testActive || autoActive)) return
+        val next = (sequence + 1) and 255
+        val sent = runCatching { bench.command(servicePacket(mode, a, b, next)) }.getOrDefault(false)
+        if (!sent) {
+            controlStatus = "Не отправлено. Отпустите BOOT и повторите."
+            if (mode == 0) bench.stop()
+            return
+        }
+        pendingSequence = next
+        controlStatus = "Ожидаем подтверждение ESP32…"
+        viewModelScope.launch {
+            delay(1800)
+            if (pendingSequence == next) {
+                bench.stop()
+                bleStatus = "Нет подтверждения. Отпустите BOOT и переподключитесь"
+            }
+        }
     }
 
     private fun switchSource(useBle: Boolean) {

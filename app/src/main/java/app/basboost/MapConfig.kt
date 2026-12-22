@@ -37,7 +37,7 @@ class MapFilter {
         val last = previous ?: rawBar
         val filtered = last + (rawBar - last) * (50f / (50 + c.filterMs))
         previous = if (valid) filtered else null
-        return s.copy(bar = if (!c.real) s.bar else if (valid) filtered else 0f,
+        return s.copy(bar = if (!c.real) s.bar else if (valid) filtered else rawBar,
             sensorVolts = sensor, absoluteKpa = kpa, unfilteredBar = rawBar,
             filteredBar = filtered, validMap = valid)
     }
