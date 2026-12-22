@@ -185,7 +185,10 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     private var sequence = 0
     private var pendingSequence: Int? = null
     private var lastFrame = 0L
+    private var reportedMapFault by mutableStateOf<Boolean?>(null)
+    val mapAlarm get() = ble && hasSample && (reportedMapFault ?: !current.validMap)
     private fun serviceFrame(state: ServiceState?) {
+        reportedMapFault = state?.mapFault
         lastFrame = android.os.SystemClock.elapsedRealtime()
         controlAvailable = state != null
         testActive = state?.mode == 1
@@ -235,6 +238,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         dieC = value
         if (value != null) peakDieC = maxOf(peakDieC ?: value, value)
     }, onReset = {
+        reportedMapFault = null
         storedSettings = null
         serviceStorageStatus = if (savingService) "Запись не подтверждена" else ""
         savingService = false

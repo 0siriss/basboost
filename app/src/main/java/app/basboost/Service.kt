@@ -17,14 +17,16 @@ data class BoardSettings(val goal: Int, val hz: Int, val limit: Int, val presets
     }
 }
 
-data class ServiceState(val mode: Int, val calculated: Int, val reason: Int, val sequence: Int, val supportsBench: Boolean = false) {
+data class ServiceState(val mode: Int, val calculated: Int, val reason: Int, val sequence: Int,
+    val supportsBench: Boolean = false, val mapFault: Boolean? = null) {
     companion object {
         fun decode(frame: ByteArray): ServiceState? {
-            val modern = frame.size == 18 && frame[16].toInt() == 2
+            val modern = frame.size == 18 && frame[16].toInt() in 2..3
             if (!modern && frame.size != 16) return null
             fun u(i: Int) = frame[i].toInt() and 255
             if (u(12) > (if (modern) 4 else 2) || u(13) > 40 || u(14) > 7) return null
-            return ServiceState(u(12), u(13), u(14), u(15), modern)
+            return ServiceState(u(12), u(13), u(14), u(15), modern,
+                if (modern && u(16) == 3) u(17) and 1 != 0 else null)
         }
     }
 }

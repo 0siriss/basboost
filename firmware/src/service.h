@@ -23,6 +23,8 @@ class ServiceControl : public BLECharacteristicCallbacks {
     float previous = 0;
     ControlSettings saved;
     bool configured = false, switchReady = false;
+    bool mapValid = false;
+    uint32_t lastMap = 0;
     uint32_t lastClosed = 0, lastOpen = 0;
 
     void off(uint8_t why) {
@@ -52,7 +54,8 @@ class ServiceControl : public BLECharacteristicCallbacks {
                     switchReady = false;
                     if (!mode && !held && !ota.updating() && configured) {
                         off(0);
-                        if (ledcSetup(channel, saved.hz, 13) <= 0) reason = 3;
+                        if (!mapValid || now - lastMap > 200) reason = 4;
+                        else if (ledcSetup(channel, saved.hz, 13) <= 0) reason = 3;
                         else {
                             ledcWrite(channel, 0);
                             ledcAttachPin(output, channel);
@@ -68,7 +71,7 @@ class ServiceControl : public BLECharacteristicCallbacks {
             if (mode == 4 && (!closed || now - started >= 60000)) off(2);
             if (mode == 1 && (!held || now - started >= 2000)) off(2);
             if (mode == 3 && (!held || now - started >= 15000)) off(2);
-            if ((mode == 3 || mode == 4) && now - lastSample > 200) off(6);
+            if ((mode == 1 || mode == 3 || mode == 4) && now - lastMap > 200) off(6);
             xSemaphoreGive(lock);
     }
     void guard() {
@@ -100,6 +103,13 @@ public:
         lastStep = millis();
         xSemaphoreGive(lock);
     }
+    void invalidateMap() {
+        if (!ready) return;
+        xSemaphoreTake(lock, portMAX_DELAY);
+        mapValid = false;
+        if (mode) off(4);
+        xSemaphoreGive(lock);
+    }
     void stop(bool linkLoss = false) {
         if (!ready) return;
         xSemaphoreTake(lock, portMAX_DELAY);
@@ -120,7 +130,8 @@ public:
             off(0);
             const bool bench = n == 5 && p[0] == 3 && p[4] >= 55 && p[4] <= 150 && p[4] % 5 == 0;
             if ((bench || (n == 4 && p[0] == 1)) && p[1] >= 10 && p[1] <= 40 && p[2] >= 5 && p[2] <= 40) {
-                if (digitalRead(9) != LOW || consumed) reason = 1;
+                if (!mapValid || millis() - lastMap > 200) reason = 4;
+                else if (digitalRead(9) != LOW || consumed) reason = 1;
                 else {
                     consumed = true;
                     if (ledcSetup(channel, p[1], 13) <= 0) reason = 3;
@@ -152,19 +163,22 @@ public:
         const float absolute = (mv / m.supply + .00842f) / .002421f;
         const float gauge = absolute - m.atmosphere / 10.f;
         f.pressure = lroundf(gauge);
+        const bool valid = f.raw && f.raw < 4095 && f.millivolts && f.millivolts < 2500 && absolute >= 20 && absolute <= 400;
+        f.reserved = valid ? 0 : 1;
         if (!ready) { f.reason = 3; return; }
         xSemaphoreTake(lock, portMAX_DELAY);
+        lastMap = millis();
+        mapValid = valid;
+        if (!valid && (mode == 1 || mode == 3 || mode == 4)) off(4);
         {
             uint32_t now = millis();
             const bool drive = mode == 3 || mode == 4;
             const uint8_t goal = drive || mode == 2 ? target : saved.goal;
             const uint8_t cap = drive || mode == 2 ? ceiling : saved.limit;
-            const bool valid = f.raw && f.raw < 4095 && f.millivolts && f.millivolts < 2500 && absolute >= 20 && absolute <= 400;
             if (drive && ota.updating()) off(2);
             else if (mode == 4 && (digitalRead(5) != LOW || now - started >= 60000)) off(2);
             else if (mode == 3 && (!connected || digitalRead(9) != LOW || now - started >= 15000)) off(2);
             else if (drive && now - lastSample > 200) off(6);
-            else if (drive && !valid) off(4);
             else if (drive && (gauge >= goal + 10 || gauge >= 150)) off(5);
             else if (drive && initialized && (previous - gauge > 10 || (previous >= 10 && gauge < 10))) off(7);
             else {

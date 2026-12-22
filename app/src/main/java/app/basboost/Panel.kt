@@ -441,6 +441,30 @@ private fun lettering() = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 
 @Composable
 private fun Gauge(vm: BoostModel, modifier: Modifier) {
+    Box(modifier) {
+        Dial(vm, Modifier.fillMaxSize())
+        if (vm.ble && vm.hasSample && vm.mapAlarm) {
+            Canvas(Modifier.align(Alignment.TopEnd).padding(8.dp).size(24.dp).semantics {
+                contentDescription = "Внимание: сигнал датчика давления вне диапазона"
+                liveRegion = LiveRegionMode.Polite
+            }) {
+                val s = size.minDimension
+                drawPath(Path().apply {
+                    moveTo(s * .5f, s * .05f)
+                    lineTo(s, s * .92f)
+                    lineTo(0f, s * .92f)
+                    close()
+                }, Color(0xffffd43b))
+                drawLine(Ink, Offset(s * .5f, s * .38f), Offset(s * .5f, s * .59f),
+                    s * .11f, StrokeCap.Round)
+                drawCircle(Ink, s * .06f, Offset(s * .5f, s * .77f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun Dial(vm: BoostModel, modifier: Modifier) {
     val paint = remember { lettering() }
     val digits = remember { lettering().apply { typeface = Typeface.create("sans-serif", Typeface.BOLD) } }
     val pressure = gaugePressure(vm.current, vm.ble)
@@ -811,7 +835,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.9.0", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.9.1", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = available, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }

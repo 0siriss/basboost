@@ -17,6 +17,7 @@ std::atomic<bool> connected{false};
 BenchOta ota;
 void stopService();
 void linkLost();
+void invalidateMap();
 
 class Callbacks : public BLEServerCallbacks {
     void onConnect(BLEServer *) override { connected = true; }
@@ -75,6 +76,7 @@ public:
         memcpy(&next, data.data(), sizeof(next));
         next.real = 1;
         stopService();
+        invalidateMap();
         if (!next.valid()) return;
         if (!stored || memcmp(&active, &next, sizeof(next))) {
             MapSettings verified;
@@ -101,6 +103,7 @@ struct Frame {
 };
 static_assert(sizeof(Frame) == 18, "BLE frame size");
 #include "service.h"
+void invalidateMap() { serviceControl.invalidateMap(); }
 
 class ControlStore : public BLECharacteristicCallbacks {
     Preferences prefs;
@@ -207,7 +210,7 @@ void loop() {
     if (disconnected) BLEDevice::startAdvertising();
     if (ota.paused()) { delay(25); return; }
     Frame frame{};
-    frame.protocol = 2;
+    frame.protocol = 3;
     frame.raw = analogRead(inputPin);
     frame.millivolts = analogReadMilliVolts(inputPin);
     serviceControl.sample(frame, mapStore.snapshot());

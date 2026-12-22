@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServiceTest {
+    @Test fun liveMapFaultIsSeparateFromStopReason() {
+        val frame = ByteArray(12) + byteArrayOf(0,0,4,0,3,1)
+        assertEquals(true, ServiceState.decode(frame)?.mapFault)
+        frame[17] = 0
+        assertEquals(false, ServiceState.decode(frame)?.mapFault)
+        frame[16] = 2
+        assertNull(ServiceState.decode(frame)?.mapFault)
+    }
     @Test fun boardSettingsAndOfflineMode() {
         val settings = BoardSettings(150,25,30,listOf(75,95,145),2,250,4)
         assertArrayEquals(byteArrayOf(1,-106,25,30,75,95,-111,2,5,4),settings.encode())
