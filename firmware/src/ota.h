@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <esp_ota_ops.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/sha256.h>
@@ -15,7 +16,14 @@ class BenchOta : public BLECharacteristicCallbacks {
     esp_ota_handle_t handle = 0;
     const esp_partition_t *slot = nullptr;
     mbedtls_sha256_context hash{};
-    SemaphoreHandle_t lock = xSemaphoreCreateMutex();
+    // BLE callbacks are serialized by BTC_TASK. One outstanding command; the
+    // worker exclusively owns the OTA handle, SHA state and session timeout.
+    TaskHandle_t worker = nullptr;
+    SemaphoreHandle_t done = nullptr;
+    uint8_t packet[244];
+    size_t packetSize = 0;
+    std::atomic<uint8_t> result{0};
+    std::atomic<bool> cancel{false}, stalled{false};
     std::atomic<uint32_t> rebootAt{0};
 
     void abortTransfer(uint8_t reason) {
@@ -69,7 +77,11 @@ class BenchOta : public BLECharacteristicCallbacks {
                 size_t part = std::min(n, sizeof(header) - filled);
                 memcpy(header + filled, p, part);
                 filled += part; p += part; n -= part;
-                if (filled == sizeof(header) && !verifyManifest()) return abortTransfer(status == 5 ? 5 : 3);
+                if (filled == sizeof(header)) {
+                    if (!verifyManifest()) return abortTransfer(status == 5 ? 5 : 3);
+                    Serial.printf("OTA verified, stack free=%u heap=%u\n",
+                        uxTaskGetStackHighWaterMark(nullptr), ESP.getFreeHeap());
+                }
             }
             if (n && (received + n > expected || esp_ota_write(handle, p, n) != ESP_OK ||
                       mbedtls_sha256_update_ret(&hash, p, n))) return abortTransfer(3);
@@ -86,22 +98,41 @@ class BenchOta : public BLECharacteristicCallbacks {
         rebootAt = millis() + 5000;
     }
 
+    void run() {
+        for (;;) {
+            bool pending = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) != 0;
+            if (status == 1 && (cancel.load() || stalled.load() || millis() - last > 15000)) abortTransfer(3);
+            if (pending && !stalled) {
+                if (packetSize == 1 && packet[0] == 1) cancel = false;
+                if (!cancel) process(packet, packetSize);
+            }
+            result = status;
+            if (pending) xSemaphoreGive(done);
+        }
+    }
+
 public:
+    void begin() {
+        done = xSemaphoreCreateBinary();
+        if (!done || xTaskCreate([](void *self) { static_cast<BenchOta*>(self)->run(); },
+                "ota_worker", 12288, this, 4, &worker) != pdPASS) stalled = true;
+    }
+    bool ready() const { return !stalled.load() && worker != nullptr; }
+    void disconnect() { cancel = true; }
     void onWrite(BLECharacteristic *c) override {
-        xSemaphoreTake(lock, portMAX_DELAY);
-        auto value = c->getValue();
-        process((const uint8_t*)value.data(), value.size());
-        xSemaphoreGive(lock);
+        if (!ready()) return;
+        size_t n = c->getLength();
+        if (!n || n > sizeof(packet)) { packet[0] = 0; packetSize = 1; }
+        else { memcpy(packet, c->getData(), n); packetSize = n; }
+        xTaskNotifyGive(worker);
+        // Do not allow the immediately following status read to overtake work.
+        if (xSemaphoreTake(done, pdMS_TO_TICKS(8000)) != pdTRUE) stalled = true;
     }
     void onRead(BLECharacteristic *c) override {
-        xSemaphoreTake(lock, portMAX_DELAY);
-        c->setValue(&status, 1);
-        xSemaphoreGive(lock);
+        uint8_t reply = ready() ? result.load() : 3;
+        c->setValue(&reply, 1);
     }
-    void tick(bool disconnected) {
+    void tick() {
         if (rebootAt && int32_t(millis() - rebootAt.load()) >= 0) ESP.restart();
-        xSemaphoreTake(lock, portMAX_DELAY);
-        if (status == 1 && (disconnected || millis() - last > 15000)) abortTransfer(3);
-        xSemaphoreGive(lock);
     }
 };

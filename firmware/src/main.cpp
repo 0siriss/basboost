@@ -13,10 +13,11 @@ constexpr uint8_t inputPin = 0;
 BLECharacteristic *telemetry;
 std::atomic<bool> restartAdvertising{false};
 std::atomic<bool> connected{false};
+BenchOta ota;
 
 class Callbacks : public BLEServerCallbacks {
     void onConnect(BLEServer *) override { connected = true; }
-    void onDisconnect(BLEServer *) override { connected = false; restartAdvertising = true; }
+    void onDisconnect(BLEServer *) override { ota.disconnect(); connected = false; restartAdvertising = true; }
 };
 struct MapSettings {
     uint8_t format = 1, real = 0;
@@ -54,7 +55,6 @@ public:
     }
 } mapStore;
 Callbacks callbacks;
-BenchOta ota;
 
 // ESP32-C3 is little endian. Only millivolts and raw are measurements.
 struct Frame {
@@ -69,6 +69,7 @@ void setup() {
     Serial.begin(115200);
     pinMode(9, INPUT_PULLUP);
     mapStore.begin();
+    ota.begin();
     analogReadResolution(12);
     analogSetPinAttenuation(inputPin, ADC_11db);
     BLEDevice::init("BasBoost Bench");
@@ -93,9 +94,17 @@ void setup() {
 
 void loop() {
     bool disconnected = restartAdvertising.exchange(false);
-    ota.tick(disconnected);
+    ota.tick();
     if (disconnected) BLEDevice::startAdvertising();
-    if (!connected) { delay(200); return; }
+    if (!connected) {
+        static uint32_t idleLog = 0;
+        if (Serial && millis() - idleLog >= 1500) {
+            idleLog = millis();
+            Serial.printf("BasBoost %s CPU=%u MHz OTA=%s heap=%u BLE idle\n", BASBOOST_RELEASE,
+                getCpuFrequencyMhz(), ota.ready() ? "ready" : "error", ESP.getFreeHeap());
+        }
+        delay(200); return;
+    }
     const uint32_t t = millis() % 12000;
     const int load = t < 2000 ? 0 : t < 5000 ? (t - 2000) / 30 :
                      t < 8000 ? 100 : t < 9000 ? (9000 - t) / 10 : 0;
@@ -109,7 +118,8 @@ void loop() {
     static uint32_t lastPrint = 0;
     if (Serial && millis() - lastPrint >= 500) {
         lastPrint = millis();
-        Serial.printf("BasBoost CPU=%u MHz GPIO0 ADC=%u mV=%u\n", getCpuFrequencyMhz(), frame.raw, frame.millivolts);
+        Serial.printf("BasBoost %s CPU=%u MHz OTA=%s GPIO0 ADC=%u mV=%u\n", BASBOOST_RELEASE,
+            getCpuFrequencyMhz(), ota.ready() ? "ready" : "error", frame.raw, frame.millivolts);
     }
     delay(50);
 }
