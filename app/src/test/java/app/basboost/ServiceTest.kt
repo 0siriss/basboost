@@ -4,6 +4,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServiceTest {
+    @Test fun boardSettingsAndOfflineMode() {
+        val settings = BoardSettings(150,25,30,listOf(75,95,145),2,250,4)
+        assertArrayEquals(byteArrayOf(1,-106,25,30,75,95,-111,2,5,4),settings.encode())
+        assertEquals(settings,BoardSettings.decode(settings.encode()))
+        assertNull(BoardSettings.decode(ByteArray(10)))
+        assertFalse(settings.copy(interval=151).valid())
+        assertEquals(4,ServiceState.decode(ByteArray(12)+byteArrayOf(4,5,0,0,2,0))?.mode)
+    }
     @Test fun benchRequiresNewProtocolAndBoundedTarget() {
         val frame = ByteArray(12) + byteArrayOf(3,10,0,9,2,0)
         assertEquals(ServiceState(3,10,0,9,true), ServiceState.decode(frame))

@@ -2,13 +2,14 @@
 using uint8_t = unsigned char;
 using uint32_t = unsigned int;
 using SemaphoreHandle_t = int*;
-constexpr int LOW=0, OUTPUT=1, portMAX_DELAY=0, pdPASS=1;
+constexpr int LOW=0, OUTPUT=1, INPUT_PULLUP=2, portMAX_DELAY=0, pdPASS=1;
 static uint32_t now;
 static bool connected=true, held=false, updating=false;
 static int pwm;
 struct { bool updating() { return ::updating; } } ota;
 uint32_t millis(){return now;}
-int digitalRead(int){return !held;}
+static bool closed=false;
+int digitalRead(int pin){return pin==5 ? !closed : !held;}
 void digitalWrite(int,int){}
 void pinMode(int,int){}
 void ledcWrite(int,int v){pwm=v;}
@@ -54,7 +55,7 @@ extern "C" int test() {
     updating=false; start.p[2]=41;rearm();if(pwm) return 10;
     s.onWrite(&preview); Frame f{890,1500};MapSettings m;tick(150);s.sample(f,m);
     if(f.mode!=2 || f.calculated<=0 || f.duty || pwm) return 11;
-    f={};s.sample(f,m);if(f.mode || f.reason!=4 || pwm) return 12;
+    f={};s.sample(f,m);if(f.calculated || pwm) return 12;
     BLECharacteristic bench{{3,25,5,4,100},5};
     auto enable=[&](){held=false;tick(120);held=true;s.onWrite(&bench);};
     auto measure=[&](int mv){tick(150);f={mv,1500};s.sample(f,m);};
@@ -71,5 +72,16 @@ extern "C" int test() {
     if(pwm || f.mode!=0 || f.reason!=2) return 21;
     enable();measure(890);updating=true;tick(10);if(pwm) return 22;
     updating=false;enable();measure(890);connected=false;tick(10);if(pwm) return 23;
+    ControlSettings cfg;cfg.limit=7;cfg.goal=120;cfg.step=2;
+    s.configure(cfg,true);held=false;closed=true;tick(500);measure(890);
+    if(pwm || f.mode || f.target!=120 || f.calculated!=2) return 24;
+    closed=false;tick(350);closed=true;tick(120);measure(890);
+    if(f.mode!=4 || !pwm || f.duty!=2) return 25;
+    linkLost();for(int i=0;i<8;i++) measure(890);
+    if(f.mode!=4 || f.duty!=7 || !pwm) return 26;
+    measure(1350);if(pwm || f.duty) return 27;
+    closed=false;tick(10);measure(890);if(pwm || f.mode) return 28;
+    closed=false;tick(350);closed=true;tick(120);measure(890);measure(0);
+    if(pwm || f.mode || f.reason!=4) return 29;
     return 0;
 }

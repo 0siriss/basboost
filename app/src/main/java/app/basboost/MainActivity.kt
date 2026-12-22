@@ -59,6 +59,30 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         get() = targetSetting
         set(value) { require(validTarget(value)); targetSetting = value; prefs.edit().putInt("serviceTarget", value).apply() }
     private val demo = Demo()
+    private var storedSettings by mutableStateOf<BoardSettings?>(null)
+    var savingService by mutableStateOf(false)
+        private set
+    var serviceStorageStatus by mutableStateOf("")
+        private set
+    var boardPresets by mutableStateOf(listOf(70, 90, 110))
+        private set
+    val storageAvailable get() = storedSettings != null
+    var stepPct by mutableIntStateOf(1)
+    var intervalMs by mutableIntStateOf(150)
+    var deadbandKpa by mutableIntStateOf(3)
+    var standalone by mutableStateOf(false)
+        private set
+    private fun draftSettings() = BoardSettings(savedTarget, savedHz, savedDuty, boardPresets, stepPct, intervalMs, deadbandKpa)
+    val serviceDirty get() = storageAvailable && draftSettings() != storedSettings
+    fun setBoardPreset(index: Int, value: Int) {
+        if (index in boardPresets.indices && value > 50 && validTarget(value) && !savingService)
+            boardPresets = boardPresets.toMutableList().apply { set(index, value) }
+    }
+    fun persistService() {
+        if (!storageAvailable || !hasSample || busy || savingMap || savingService || testActive || autoActive || pendingSequence != null) return
+        savingService = runCatching { bench.saveStorage(draftSettings()) }.getOrDefault(false)
+        serviceStorageStatus = if (savingService) "Запись и проверка…" else "Запись не началась. Повторите ещё раз."
+    }
     private val releases = ReleaseClient(app)
     var busy by mutableStateOf(false)
         private set
@@ -69,7 +93,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
 
     private fun update(message: String, block: suspend () -> Unit) {
         if (busy) return
-        if (testActive || autoActive || pendingSequence != null || savingMap) {
+        if (testActive || autoActive || pendingSequence != null || savingMap || savingService) {
             updateStatus = "Сначала остановите сервисный режим"
             return
         }
@@ -166,7 +190,9 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         controlAvailable = state != null
         testActive = state?.mode == 1
         benchAvailable = state?.supportsBench == true
-        benchActive = state?.mode == 3
+        val wasStandalone = standalone
+        standalone = state?.mode == 4
+        benchActive = state?.mode == 3 || standalone
         autoActive = state?.mode == 2 || benchActive
         calculatedDuty = state?.calculated ?: 0
         if (state == null) {
@@ -174,7 +200,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
             return
         }
         sequence = state.sequence
-        if (pendingSequence == state.sequence || state.reason != 0 && pendingSequence == null) {
+        if (pendingSequence == state.sequence || (state.reason != 0 || wasStandalone != standalone) && pendingSequence == null) {
             pendingSequence = null
             startPending = false
             controlStatus = when (state.reason) {
@@ -189,6 +215,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
                     1 -> "Идёт тест. Отпустите BOOT для остановки"
                     2 -> "Расчёт на ESP32. Выход выключен"
                     3 -> "Стенд: автоматический ШИМ на GPIO4. Отпустите BOOT для остановки"
+                    4 -> "Автономный стенд. Для остановки разомкните GPIO5 и GND."
                     else -> "Выход выключен"
                 }
             }
@@ -208,10 +235,14 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         dieC = value
         if (value != null) peakDieC = maxOf(peakDieC ?: value, value)
     }, onReset = {
+        storedSettings = null
+        serviceStorageStatus = if (savingService) "Запись не подтверждена" else ""
+        savingService = false
         if (savingMap) mapStatus = "Запись не подтверждена. Переподключитесь и проверьте параметры."
         savingMap = false
         startPending = false
         benchActive = false
+        standalone = false
         benchAvailable = false
         pendingSequence = null
         controlAvailable = false
@@ -222,6 +253,23 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         dieC = null
         peakDieC = null
         rssiDbm = null
+    }, onStorage = { stored ->
+        storedSettings = stored
+        if (stored != null) {
+            hzSetting = stored.hz
+            dutySetting = stored.limit
+            targetSetting = stored.goal
+            boardPresets = stored.presets
+            stepPct = stored.step
+            intervalMs = stored.interval
+            deadbandKpa = stored.band
+        }
+        serviceStorageStatus = when {
+            stored == null -> "Память настроек недоступна. Нужна прошивка 0.9.0."
+            savingService -> "Записано на ESP32 и проверено"
+            else -> "Настройки загружены с ESP32"
+        }
+        savingService = false
     }, onConfig = { config ->
         mapConfig = config?.copy(real = true)
         mapStatus = if (config == null) "Настройки недоступны. Нужна прошивка 0.4.0 или новее."
@@ -235,7 +283,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     })
 
     fun saveMap(config: MapConfig) {
-        if (busy || savingMap || !ble || !hasSample || testActive || autoActive || pendingSequence != null) return
+        if (busy || savingMap || savingService || !ble || !hasSample || testActive || autoActive || pendingSequence != null) return
         savingMap = runCatching { bench.saveMap(config) }.getOrDefault(false)
         mapStatus = if (savingMap)
             "Сохранение и проверка…" else "Запись недоступна. Проверьте соединение и настройки."
@@ -250,13 +298,13 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     fun stopControl() = sendControl(0, 0, 0)
 
     private fun sendControl(mode: Int, a: Int, b: Int, goal: Int = 0) {
-        if (mode != 0 && (busy || savingMap || !controlAvailable || !hasSample || pendingSequence != null ||
+        if (mode != 0 && (busy || savingMap || savingService || serviceDirty || !controlAvailable || !hasSample || pendingSequence != null ||
                 android.os.SystemClock.elapsedRealtime() - lastFrame > 500 || testActive || autoActive)) return
         val next = ((pendingSequence ?: sequence) + 1) and 255
         val sent = runCatching { bench.command(servicePacket(mode, a, b, next, goal)) }.getOrDefault(false)
         if (!sent) {
-            controlStatus = "Не отправлено. Отпустите BOOT и повторите."
-            if (mode == 0) bench.stop()
+            controlStatus = if (standalone) "Не отправлено. Разомкните GPIO5 и GND." else "Не отправлено. Отпустите BOOT и повторите."
+            if (mode == 0 && !standalone) bench.stop()
             return
         }
         pendingSequence = next
@@ -265,8 +313,9 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             delay(1800)
             if (pendingSequence == next) {
+                val local = standalone
                 bench.stop()
-                bleStatus = "Нет подтверждения. Отпустите BOOT и переподключитесь"
+                bleStatus = if (local) "Нет подтверждения. Разомкните GPIO5 и GND." else "Нет подтверждения. Отпустите BOOT и переподключитесь"
             }
         }
     }

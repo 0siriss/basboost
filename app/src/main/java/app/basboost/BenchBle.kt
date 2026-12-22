@@ -20,6 +20,7 @@ class BenchBle(
     private val onSample: (Sample) -> Unit,
     private val onStatus: (String) -> Unit,
     private val onConfig: (MapConfig?) -> Unit,
+    private val onStorage: (BoardSettings?) -> Unit,
     private val onTemperature: (Float?) -> Unit,
     private val onService: (ServiceState?) -> Unit,
     private val onRssi: (Int?) -> Unit,
@@ -46,13 +47,43 @@ class BenchBle(
     private var fastReplies: Channel<FastOtaReply>? = null
     private val mapId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000004")
     private val controlId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000006")
+    private val storageId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000007")
+    private var storagePending = false
+    private var expectedSettings: BoardSettings? = null
+    private val storageTimeout = Runnable { if (storagePending) fail("Нет ответа настроек ESP32. Переподключитесь.") }
+
+    private fun readStorage(connection: BluetoothGatt) {
+        val c = connection.getService(serviceId)?.getCharacteristic(storageId)
+        storagePending = c != null && connection.readCharacteristic(c)
+        if (storagePending) main.postDelayed(storageTimeout, 5000) else onStorage(null)
+    }
+
+    @Suppress("DEPRECATION")
+    fun saveStorage(settings: BoardSettings): Boolean {
+        val connection = gatt ?: return false
+        if (!subscribed || storagePending || writingControl || replies != null || mapPending || otaStarting || rssiPending) return false
+        val c = connection.getService(serviceId)?.getCharacteristic(storageId) ?: return false
+        val bytes = settings.encode()
+        val ok = if (Build.VERSION.SDK_INT >= 33) {
+            connection.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+        } else {
+            c.value = bytes
+            connection.writeCharacteristic(c)
+        }
+        if (ok) {
+            storagePending = true
+            expectedSettings = settings
+            main.postDelayed(storageTimeout, 5000)
+        }
+        return ok
+    }
     private var writingControl = false
     private val controlTimeout = Runnable { if (writingControl) fail("Нет ответа на команду. Отпустите BOOT.") }
 
     @Suppress("DEPRECATION")
     fun command(data: ByteArray): Boolean {
         val connection = gatt ?: return false
-        if (!subscribed || writingControl || replies != null || mapPending || otaStarting || rssiPending) return false
+        if (!subscribed || storagePending || writingControl || replies != null || mapPending || otaStarting || rssiPending) return false
         val c = connection.getService(serviceId)?.getCharacteristic(controlId) ?: return false
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             connection.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
@@ -73,7 +104,7 @@ class BenchBle(
     private val pollRssi = object : Runnable {
         override fun run() {
             if (!subscribed) return
-            if (!writingControl && !mapPending && !otaStarting && replies == null) {
+            if (!storagePending && !writingControl && !mapPending && !otaStarting && replies == null) {
                 if (rssiPending) onRssi(null)
                 else {
                     rssiPending = runCatching { gatt?.readRemoteRssi() == true }.getOrDefault(false)
@@ -89,7 +120,7 @@ class BenchBle(
     @Suppress("DEPRECATION")
     fun saveMap(config: MapConfig): Boolean {
         val connection = gatt ?: return false
-        if (!subscribed || writingControl || replies != null || mapPending || otaStarting || rssiPending || !config.valid()) return false
+        if (!subscribed || storagePending || writingControl || replies != null || mapPending || otaStarting || rssiPending || !config.valid()) return false
         val c = connection.getService(serviceId)?.getCharacteristic(mapId) ?: return false
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             connection.writeCharacteristic(c, config.encode(), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
@@ -112,7 +143,7 @@ class BenchBle(
             withTimeoutOrNull(2000) { while (rssiPending) delay(25) }
             check(!rssiPending) { "Android не завершил чтение RSSI. Переподключите BLE." }
         } finally { otaStarting = false }
-        check(subscribed && replies == null && !mapPending) { "Нет соединения или идёт чтение настроек" }
+        check(subscribed && replies == null && !mapPending && !storagePending) { "Нет соединения или идёт чтение настроек" }
         val connection = checkNotNull(gatt)
         val c = connection.getService(serviceId)?.getCharacteristic(otaId)
             ?: error("Сначала установите прошивку с OTA по USB")
@@ -317,6 +348,8 @@ class BenchBle(
         }
 
         override fun onCharacteristicWrite(connection: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = dispatch(connection) {
+            if (c.uuid == storageId && storagePending && (status != 0 || !connection.readCharacteristic(c)))
+                fail("Не удалось подтвердить запись настроек контроллера")
             if (c.uuid == controlId) {
                 writingControl = false
                 main.removeCallbacks(controlTimeout)
@@ -333,12 +366,23 @@ class BenchBle(
         }
 
         override fun onCharacteristicRead(connection: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray, status: Int) = dispatch(connection) {
+            if (c.uuid == storageId && storagePending) {
+                main.removeCallbacks(storageTimeout)
+                storagePending = false
+                val read = if (status == 0) BoardSettings.decode(value) else null
+                if (expectedSettings != null && expectedSettings != read) fail("Запись на ESP32 не подтверждена")
+                else onStorage(read)
+                expectedSettings = null
+            }
             if (c.uuid == mapId && mapPending) {
                 main.removeCallbacks(mapTimeout)
                 mapPending = false
                 val config = if (status == 0) MapConfig.decode(value) else null
                 if (requested != null && requested != config) fail("Настройки MAP не сохранены. Подключитесь снова.")
-                else onConfig(config)
+                else {
+                    onConfig(config)
+                    if (requested == null) readStorage(connection)
+                }
                 requested = null
             }
             if (c.uuid == otaId) replies?.trySend(OtaReply(OtaOp.READ, status, value.singleOrNull()?.toInt()))
@@ -460,6 +504,9 @@ class BenchBle(
     }
 
     private fun cleanup() {
+        main.removeCallbacks(storageTimeout)
+        expectedSettings = null
+        storagePending = false
         main.removeCallbacks(controlTimeout)
         writingControl = false
         main.removeCallbacks(pollRssi)

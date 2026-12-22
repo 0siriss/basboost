@@ -16,10 +16,11 @@ std::atomic<bool> restartAdvertising{false};
 std::atomic<bool> connected{false};
 BenchOta ota;
 void stopService();
+void linkLost();
 
 class Callbacks : public BLEServerCallbacks {
     void onConnect(BLEServer *) override { connected = true; }
-    void onDisconnect(BLEServer *) override { connected = false; stopService(); ota.disconnect(); restartAdvertising = true; }
+    void onDisconnect(BLEServer *) override { connected = false; linkLost(); ota.disconnect(); restartAdvertising = true; }
 };
 struct MapSettings {
     uint8_t format = 1, real = 1;
@@ -101,6 +102,42 @@ struct Frame {
 static_assert(sizeof(Frame) == 18, "BLE frame size");
 #include "service.h"
 
+class ControlStore : public BLECharacteristicCallbacks {
+    Preferences prefs;
+    ControlSettings active;
+    bool ready = false, failed = false;
+public:
+    void begin() {
+        ready = prefs.begin("basboost", false);
+        ControlSettings saved;
+        const bool persisted = ready && prefs.getBytesLength("control") == sizeof(saved) &&
+            prefs.getBytes("control", &saved, sizeof(saved)) == sizeof(saved) && saved.valid();
+        if (persisted) active = saved;
+        serviceControl.configure(active, persisted);
+    }
+    void onRead(BLECharacteristic *c) override {
+        if (failed || !ready) {
+            uint8_t error = 0;
+            c->setValue(&error, 1);
+            failed = false;
+        } else c->setValue(reinterpret_cast<uint8_t*>(&active), sizeof(active));
+    }
+    void onWrite(BLECharacteristic *c) override {
+        failed = true;
+        ControlSettings next, verified;
+        if (!ready || ota.updating() || c->getLength() != sizeof(next)) return;
+        memcpy(&next, c->getData(), sizeof(next));
+        if (!next.valid()) return;
+        stopService();
+        if (prefs.putBytes("control", &next, sizeof(next)) != sizeof(next) ||
+            prefs.getBytes("control", &verified, sizeof(verified)) != sizeof(verified) ||
+            memcmp(&next, &verified, sizeof(next))) return;
+        active = verified;
+        serviceControl.configure(active, true);
+        failed = false;
+    }
+} controlStore;
+
 int16_t dieTemperature() {
     static int16_t cached = INT16_MIN;
     static uint32_t last = 0;
@@ -132,6 +169,7 @@ void setup() {
     Serial.begin(115200);
     pinMode(9, INPUT_PULLUP);
     serviceControl.begin();
+    controlStore.begin();
     ota.beforeStart = stopService;
     mapStore.begin();
     ota.begin();
@@ -154,6 +192,8 @@ void setup() {
         BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_READ));
     service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000006",
         BLECharacteristic::PROPERTY_WRITE)->setCallbacks(&serviceControl);
+    service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000007",
+        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_READ)->setCallbacks(&controlStore);
     service->start();
     auto advertising = BLEDevice::getAdvertising();
     advertising->addServiceUUID(serviceId);
@@ -166,21 +206,21 @@ void loop() {
     ota.tick();
     if (disconnected) BLEDevice::startAdvertising();
     if (ota.paused()) { delay(25); return; }
-    if (!connected) {
-        static uint32_t idleLog = 0;
-        if (Serial && millis() - idleLog >= 1500) {
-            idleLog = millis();
-            Serial.printf("BasBoost %s CPU=%u MHz OTA=%s heap=%u BLE idle\n", BASBOOST_RELEASE,
-                getCpuFrequencyMhz(), ota.ready() ? "ready" : "error", ESP.getFreeHeap());
-        }
-        delay(200); return;
-    }
     Frame frame{};
     frame.protocol = 2;
     frame.raw = analogRead(inputPin);
     frame.millivolts = analogReadMilliVolts(inputPin);
-    frame.dieDeciC = dieTemperature();
     serviceControl.sample(frame, mapStore.snapshot());
+    if (!connected) {
+        static uint32_t idleLog = 0;
+        if (Serial && millis() - idleLog >= 1500) {
+            idleLog = millis();
+            Serial.printf("BasBoost %s BLE idle MAP=%d target=%u calculated=%u output=%u\n", BASBOOST_RELEASE,
+                frame.pressure, frame.target, frame.calculated, frame.duty);
+        }
+        delay(50); return;
+    }
+    frame.dieDeciC = dieTemperature();
     telemetry->setValue(reinterpret_cast<uint8_t *>(&frame), sizeof(frame));
     telemetry->notify();
     static uint32_t lastPrint = 0;

@@ -45,9 +45,9 @@ private fun mode(boost: Boolean) = if (boost) "BOOST" else "BASE"
 private val BoostModel.showUpdateInHeader: Boolean
     get() = updateStatus.isNotBlank() && (busy || (ble && updateStatus.startsWith("OTA:")))
 private val BoostModel.idle: Boolean
-    get() = !busy && !savingMap && !startPending && !testActive && !autoActive && !benchActive
+    get() = !busy && !savingMap && !savingService && !startPending && !testActive && !autoActive && !benchActive
 private val BoostModel.canStart: Boolean
-    get() = ble && hasSample && controlAvailable && idle
+    get() = ble && hasSample && controlAvailable && idle && (!storageAvailable || !serviceDirty)
 private val BoostModel.canBench: Boolean
     get() = benchAvailable && canStart && mapConfig != null && current.validMap &&
         savedTarget in 55..150 && savedTarget % 5 == 0 && savedHz in 10..40 && savedDuty in 5..40
@@ -59,7 +59,12 @@ private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, 
 fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
     val view = LocalView.current
     val driving = vm.testActive || vm.benchActive || vm.startPending
-    if (vm.busy || driving) {
+    // BLE loss clears live flags, but does not stop a switch-controlled run.
+    var lastStandalone by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(vm.ble, vm.hasSample, vm.controlAvailable, vm.standalone) {
+        if (vm.ble && vm.hasSample && vm.controlAvailable) lastStandalone = vm.standalone
+    }
+    if (vm.busy || vm.savingService || driving) {
         DisposableEffect(view) {
             val previous = view.keepScreenOn
             view.keepScreenOn = true
@@ -99,8 +104,19 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
             Column(Modifier.fillMaxSize().widthIn(max = 1100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (driving || vm.autoActive) {
                     Button(onClick = { vm.stopControl() }, modifier = Modifier.fillMaxWidth().padding(8.dp).heightIn(min = 52.dp)) {
-                        Text(if (driving) "СТОП · Отпустите BOOT" else "СТОП · Остановить расчёт", fontWeight = FontWeight.Bold)
+                        Text(when {
+                            vm.standalone -> "СТОП · Автономный стенд · GPIO5"
+                            vm.benchActive || vm.testActive -> "СТОП · Отпустите BOOT"
+                            vm.startPending -> "СТОП · Ожидание ответа ESP32"
+                            else -> "СТОП · Остановить расчёт"
+                        }, fontWeight = FontWeight.Bold)
                     }
+                }
+                if (vm.standalone || (lastStandalone && vm.ble && (!vm.hasSample || !vm.controlAvailable))) {
+                    Text(if (vm.standalone && vm.hasSample) "До 60 с. Для остановки разомкните GPIO5–GND. Потеря BLE не остановит стенд."
+                        else "Состояние стенда неизвестно. Потеря BLE не останавливает стенд. Разомкните GPIO5–GND.",
+                        color = Fire, fontSize = 14.sp, lineHeight = 18.sp, modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                            .semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 if (!driving && !vm.autoActive) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
                     verticalAlignment = Alignment.CenterVertically) {
@@ -507,7 +523,7 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
         }
         if (vm.ble) {
             OutlinedButton(onClick = service, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text("Сервис · Расчёт, стенд и тест клапана  ›")
+                Text("Сервис · Цель, пресеты и стенд  ›")
             }
             MapSettings(vm, diagnose)
         }
@@ -546,7 +562,7 @@ private fun Service(vm: BoostModel, back: () -> Unit) {
     val editable = vm.idle
     val ready = vm.canStart
     val canCalculate = ready && vm.mapConfig != null && vm.current.validMap
-    var confirm by remember(ready) { mutableStateOf(false) }
+    var confirm by remember(ready, hz, duty) { mutableStateOf(false) }
     var benchConfirm by remember(vm.canBench, vm.mapConfig, hz, duty, target) { mutableStateOf(false) }
     val scroll = rememberScrollState()
     LaunchedEffect(vm.autoActive, vm.testActive, vm.startPending) {
@@ -568,54 +584,86 @@ private fun Service(vm: BoostModel, back: () -> Unit) {
         if (note != null) Text(note, color = Fire)
         if (vm.controlStatus.isNotBlank()) Text(vm.controlStatus, color = Ice,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-        if (vm.startPending) return@Column
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(when {
-                vm.benchActive -> "Стенд · управление по MAP"
+                vm.standalone -> "Автономный стенд · GPIO5"
+                vm.benchActive -> "Стенд · удерживайте BOOT"
                 vm.testActive -> "Тест клапана · 2 с"
                 vm.autoActive -> "Расчёт ШИМ · без выхода"
-                else -> "Давление и цель"
+                else -> "Давление и ШИМ"
             }, color = if (vm.benchActive || vm.testActive) Fire else Ice, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             if (vm.hasSample) {
                 val reading = vm.current
                 DiagnosticRow(if (reading.validMap) "Давление MAP" else "Экстраполяция",
                     pressureText(if (reading.validMap) reading.bar else reading.unfilteredBar), White)
-                if (!reading.validMap) Text(InvalidMap, color = Fire)
+                if (!reading.validMap) Text("MAP недостоверен · расчёт только для диагностики", color = Fire)
                 if (vm.mapConfig == null) Text("Настройки по умолчанию · не для управления", color = Fire)
             }
-            if (vm.autoActive) {
-                DiagnosticRow("Цель", bars(vm.controlTarget), White)
-                DiagnosticRow("Расчёт ШИМ", if (vm.hasSample && vm.current.validMap) "${vm.calculatedDuty} %" else "—", Ice)
-                DiagnosticRow("Выход ESP32", if (vm.hasSample && vm.controlAvailable) "${vm.current.duty} %" else "—", White)
-                if (vm.benchActive) {
-                    Text("$hz Гц · не более $duty % · до 15 с. Ниже +0.10 бар выход выключен. Для остановки отпустите BOOT.", color = Fire)
-                }
-            } else if (vm.testActive) {
-                DiagnosticRow("Выход ESP32", if (vm.hasSample) "${vm.current.duty} %" else "—", Fire)
-            } else {
-                ServiceValue("Цель · 0.55–1.50 бар · шаг 0.05", target, 55..150, 5, bars(target), editable) { vm.savedTarget = it }
-                Text("Расчёт ШИМ по MAP без сигнала на клапан.", color = Muted, fontSize = 14.sp)
-                OutlinedButton(onClick = { if (vm.canStart && vm.mapConfig != null && vm.current.validMap) vm.startAuto(target) },
-                    enabled = canCalculate, modifier = Modifier.fillMaxWidth()) { Text("Начать расчёт") }
+            val live = vm.hasSample && vm.controlAvailable
+            if (vm.autoActive) DiagnosticRow("Цель", bars(vm.controlTarget), White)
+            DiagnosticRow("Расчёт ШИМ", if (live && (vm.storageAvailable || vm.autoActive)) "${vm.calculatedDuty} %" else "—",
+                if (live && !vm.current.validMap) Fire else Ice)
+            DiagnosticRow("Фактический выход ESP32", if (live) "${vm.current.duty} %" else "—", White)
+            if (vm.standalone) {
+                Text("Для повторного запуска разомкните переключатель и снова замкните его. BOOT не требуется.", color = Muted, fontSize = 14.sp)
+            } else if (vm.benchActive) {
+                Text("$hz Гц · не более $duty % · до 15 с. Ниже +0.10 бар выход выключен. Для остановки отпустите BOOT.", color = Fire)
+            } else if (vm.storageAvailable && !vm.testActive) {
+                Text("ESP32 непрерывно рассчитывает ШИМ по настройкам платы. Сам расчёт не включает клапан.", color = Muted, fontSize = 14.sp)
             }
         }
-        if (vm.autoActive || vm.testActive) return@Column
+        if (vm.autoActive || vm.testActive || vm.startPending) return@Column
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("ШИМ · стенд и тест", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("Настройки сервиса", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            ServiceValue("Цель · 0.55–1.50 бар · шаг 0.05", target, 55..150, 5, bars(target), editable) { vm.savedTarget = it }
+            if (vm.storageAvailable) BoardPresets(vm)
             ServiceValue("Частота · 10–40 Гц", hz, 10..40, 1, "$hz Гц", editable) { vm.savedHz = it }
             ServiceValue("Предел на стенде / заполнение в тесте · 5–40 %", duty, 5..40, 1, "$duty %", editable) { vm.savedDuty = it }
-            Text("На телефоне сохранено: ${bars(target)} · $hz Гц · $duty %. Разрешение на запуск не сохраняется.", color = Ice, fontSize = 14.sp)
+            if (vm.storageAvailable) {
+                HorizontalDivider(color = Edge)
+                Text("Регулирование по MAP", color = White, fontWeight = FontWeight.Bold)
+                ServiceValue("Шаг заполнения ШИМ · 1–3 %", vm.stepPct, 1..3, 1, "${vm.stepPct} %", editable) { vm.stepPct = it }
+                ServiceValue("Интервал коррекции · 100–500 мс · шаг 50", vm.intervalMs, 100..500, 50, "${vm.intervalMs} мс", editable) { vm.intervalMs = it }
+                ServiceValue("Зона нечувствительности · 1–5 кПа", vm.deadbandKpa, 1..5, 1, "${vm.deadbandKpa} кПа", editable) { vm.deadbandKpa = it }
+            }
+            if (vm.serviceStorageStatus.isNotBlank()) Text(vm.serviceStorageStatus, color = Ice, fontSize = 14.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            if (vm.storageAvailable) {
+                if (vm.savingService) LinearProgressIndicator(Modifier.fillMaxWidth())
+                else Text(if (vm.serviceDirty) "Перед запуском сохраните изменения на ESP32."
+                    else "Перед первым запуском стенда сохраните настройки, даже если ничего не меняли.",
+                    color = if (vm.serviceDirty) Fire else Muted, fontSize = 14.sp)
+                Button(onClick = {
+                    if (vm.idle && vm.hasSample && vm.storageAvailable) vm.persistService()
+                }, enabled = editable && vm.hasSample, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (vm.savingService) "Запись и проверка…" else "Сохранить и проверить на ESP32")
+                }
+                Text("Приложение сверит все настройки с платой. Запись не запускает стенд.", color = Muted, fontSize = 14.sp)
+            } else if (vm.hasSample) {
+                Text("Сохранение на плате недоступно. Проверьте обновления в настройках.", color = Muted, fontSize = 14.sp)
+            }
+            OutlinedButton(onClick = { if (vm.canStart && vm.mapConfig != null && vm.current.validMap && target == vm.savedTarget) vm.startAuto(target) },
+                enabled = canCalculate, modifier = Modifier.fillMaxWidth()) { Text("Включить режим расчёта без выхода") }
+        }
+        if (vm.storageAvailable) {
+            Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Автономный стенд · GPIO5", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                Text("Только изолированный пневмостенд без автомобиля. Нужны достоверный MAP и сохранённые настройки.", color = Fire, fontSize = 14.sp)
+                Text("Пуск · Включите питание в положении OFF. После загрузки замкните GPIO5 на GND переключателем с фиксацией. Без автозапуска, с телефоном или без него. BOOT не нужен.", color = White, fontSize = 14.sp)
+                Text("Стоп · Разомкните цепь (OFF) или нажмите СТОП. Стенд также остановится при начале OTA или через 60 с. Повторный пуск: OFF → ON.", color = White, fontSize = 14.sp)
+                Text("Отключение BLE не останавливает стенд.", color = Fire, fontSize = 14.sp)
+            }
         }
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Стенд · управление по MAP", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("ESP32 меняет ШИМ по давлению. Ниже +0.10 бар сигнал на клапан не подаётся.", color = Muted, fontSize = 14.sp)
+            Text("Стенд с телефона · BOOT", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("После запуска ESP32 регулирует ШИМ по давлению только при удержании BOOT. Ниже +0.10 бар выход выключен.", color = Muted, fontSize = 14.sp)
             Text("Реальный выход · до 15 с. Только на изолированном пневмостенде без двигателя. Удерживайте BOOT всё время.", color = Fire, fontSize = 14.sp)
             if (vm.hasSample && !vm.benchAvailable) Text("Для стенда нужна прошивка с поддержкой управления по MAP.", color = Muted)
-            Button(onClick = { benchConfirm = true }, enabled = vm.canBench, modifier = Modifier.fillMaxWidth()) { Text("Подготовить стенд") }
+            Button(onClick = { benchConfirm = true }, enabled = vm.canBench, modifier = Modifier.fillMaxWidth()) { Text("Подготовить стенд · BOOT") }
         }
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Тест клапана · 2 с", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("Реальный выход ШИМ. Только на изолированном стенде, без автомобиля.", color = Fire, fontSize = 14.sp)
+            Text("Реальный выход ШИМ при удержании BOOT. Только на изолированном стенде, без автомобиля.", color = Fire, fontSize = 14.sp)
             Text("$hz Гц · $duty %", color = White)
             Button(onClick = { confirm = true }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text("Подготовить тест") }
         }
@@ -658,8 +706,27 @@ private fun Service(vm: BoostModel, back: () -> Unit) {
             }, dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
             confirmButton = { Button(enabled = checked, onClick = {
                 confirm = false
-                if (checked && vm.canStart) vm.startTest(hz, duty)
+                if (checked && vm.canStart && hz == vm.savedHz && duty == vm.savedDuty) vm.startTest(hz, duty)
             }) { Text("Запустить на 2 с") } })
+    }
+}
+
+@Composable
+private fun BoardPresets(vm: BoostModel) {
+    Text("Пресеты ESP32", color = White, fontWeight = FontWeight.Bold)
+    Text("Нажмите на пресет, чтобы выбрать цель. Чтобы изменить пресет, скопируйте в него текущую цель.", color = Muted, fontSize = 14.sp)
+    vm.boardPresets.forEachIndexed { index, value ->
+        val name = "P${index + 1}"
+        val matches = vm.savedTarget == value
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedButton(enabled = vm.idle, modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp), onClick = {
+                    if (vm.idle && vm.storageAvailable) vm.savedTarget = value
+                }) { Text("$name · ${bars(value)}", color = if (!vm.idle) Muted else if (matches) Ice else Fire) }
+            TextButton(enabled = vm.idle && !matches, modifier = Modifier.weight(1f), onClick = {
+                if (vm.idle && vm.storageAvailable) vm.setBoardPreset(index, vm.savedTarget)
+            }) { Text("Цель → $name") }
+        }
     }
 }
 
@@ -744,7 +811,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.8.1", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.9.0", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = available, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }

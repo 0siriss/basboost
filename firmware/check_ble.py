@@ -20,7 +20,7 @@ async def main():
             bar, duty, mv, target, raw, die, mode, calc, reason, seq, protocol, _ = struct.unpack('<hHHHHhBBBBBB', data)
             assert protocol == 2
             assert -100 <= die <= 1250, f'Invalid die temperature: {die}'
-            assert mode == duty == target == calc == 0, 'Expected idle bench'
+            assert mode == duty == 0 and 55 <= target <= 150 and 0 <= calc <= 40, 'Expected idle bench'
             assert 0 <= raw <= 4095 and 0 <= mv <= 3300
             if i in (0, 9, 19):
                 print(f'frame {i+1}: GPIO0 {raw}/4095, {mv} mV, die {die/10} C')
