@@ -19,7 +19,10 @@ class BenchBle(
     context: Context,
     private val onSample: (Sample) -> Unit,
     private val onStatus: (String) -> Unit,
-    private val onConfig: (MapConfig?) -> Unit
+    private val onConfig: (MapConfig?) -> Unit,
+    private val onTemperature: (Float?) -> Unit,
+    private val onRssi: (Int?) -> Unit,
+    private val onReset: () -> Unit
 ) {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
@@ -42,13 +45,28 @@ class BenchBle(
     private var fastReplies: Channel<FastOtaReply>? = null
     private val mapId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000004")
     private var mapPending = false
+    private var rssiPending = false
+    private var otaStarting = false
+    private val pollRssi = object : Runnable {
+        override fun run() {
+            if (!subscribed) return
+            if (!mapPending && !otaStarting && replies == null) {
+                if (rssiPending) onRssi(null)
+                else {
+                    rssiPending = runCatching { gatt?.readRemoteRssi() == true }.getOrDefault(false)
+                    if (!rssiPending) onRssi(null)
+                }
+            }
+            main.postDelayed(this, 2000)
+        }
+    }
     private var requested: MapConfig? = null
     private val mapTimeout = Runnable { if (mapPending) fail("Нет ответа настроек MAP. Подключитесь снова.") }
 
     @Suppress("DEPRECATION")
     fun saveMap(config: MapConfig): Boolean {
         val connection = gatt ?: return false
-        if (!subscribed || replies != null || mapPending || !config.valid()) return false
+        if (!subscribed || replies != null || mapPending || otaStarting || rssiPending || !config.valid()) return false
         val c = connection.getService(serviceId)?.getCharacteristic(mapId) ?: return false
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             connection.writeCharacteristic(c, config.encode(), BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
@@ -66,6 +84,11 @@ class BenchBle(
 
     @Suppress("DEPRECATION")
     suspend fun flash(bytes: ByteArray, compat: Boolean, progress: (String) -> Unit) {
+        otaStarting = true
+        try {
+            withTimeoutOrNull(2000) { while (rssiPending) delay(25) }
+            check(!rssiPending) { "Android не завершил чтение RSSI. Переподключите BLE." }
+        } finally { otaStarting = false }
         check(subscribed && replies == null && !mapPending) { "Нет соединения или идёт чтение настроек" }
         val connection = checkNotNull(gatt)
         val c = connection.getService(serviceId)?.getCharacteristic(otaId)
@@ -260,6 +283,10 @@ class BenchBle(
     }
 
     private fun callbacks(epoch: Int) = object : BluetoothGattCallback() {
+        override fun onReadRemoteRssi(connection: BluetoothGatt, rssi: Int, status: Int) = dispatch(connection) {
+            rssiPending = false
+            if (replies == null) onRssi(rssi.takeIf { status == BluetoothGatt.GATT_SUCCESS && it in -127..-1 })
+        }
         override fun onMtuChanged(connection: BluetoothGatt, value: Int, status: Int) = dispatch(connection) {
             if (!mtuPending) return@dispatch
             mtu = if (status == 0) value.coerceIn(23, 247) else 23
@@ -336,6 +363,7 @@ class BenchBle(
                     fail("Ошибка подписки BLE ($status). Запустите снова.")
                 } else {
                     subscribed = true
+                    main.postDelayed(pollRssi, 500)
                     val config = connection.getService(serviceId)?.getCharacteristic(mapId)
                     mapPending = config != null && connection.readCharacteristic(config)
                     if (mapPending) main.postDelayed(mapTimeout, 5000) else onConfig(null)
@@ -360,8 +388,8 @@ class BenchBle(
         private fun receive(connection: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) =
             dispatch(connection) {
                 if (!subscribed || characteristic !== telemetry) return@dispatch
-                if (value.size != 10) {
-                    onStatus("Неверный размер кадра BLE: ${value.size}, ожидается 10")
+                if (value.size != 10 && value.size != 12) {
+                    onStatus("Неверный размер кадра BLE: ${value.size}, ожидается 10 или 12")
                     return@dispatch
                 }
                 fun u16(offset: Int) = (value[offset].toInt() and 255) or ((value[offset + 1].toInt() and 255) shl 8)
@@ -371,6 +399,7 @@ class BenchBle(
                     return@dispatch
                 }
                 val sample = Sample(u16(0).toShort().toFloat() / 100f, u16(2), u16(4) / 1000f, u16(6) / 100f, raw)
+                onTemperature(decodeDieC(value))
                 if (replies == null) armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
                 onStatus("BLE: телеметрия получена")
                 onSample(sample)
@@ -402,6 +431,9 @@ class BenchBle(
     }
 
     private fun cleanup() {
+        main.removeCallbacks(pollRssi)
+        rssiPending = false
+        onReset()
         main.removeCallbacks(mapTimeout)
         mapPending = false
         requested = null

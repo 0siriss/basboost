@@ -5,6 +5,7 @@
 #include <atomic>
 #include "ota.h"
 #include <Preferences.h>
+#include <driver/temp_sensor.h>
 
 namespace {
 constexpr char serviceId[] = "7431aa00-4d21-4db4-b100-000000000001";
@@ -56,13 +57,40 @@ public:
 } mapStore;
 Callbacks callbacks;
 
-// ESP32-C3 is little endian. Only millivolts and raw are measurements.
+// First 10 bytes retain the original layout. INT16_MIN means no reading.
 struct Frame {
     int16_t demoPressure;
     uint16_t demoDuty, millivolts;
     uint16_t demoTarget, raw;
+    int16_t dieDeciC;
 };
-static_assert(sizeof(Frame) == 10, "BLE frame size");
+static_assert(sizeof(Frame) == 12, "BLE frame size");
+
+int16_t dieTemperature() {
+    static int16_t cached = INT16_MIN;
+    static uint32_t last = 0;
+    static bool started = false;
+    if (started && millis() - last < 2000) return cached;
+    started = true;
+    last = millis();
+    cached = INT16_MIN;
+    temp_sensor_config_t config = TSENS_CONFIG_DEFAULT();
+    float c = 0;
+    if (temp_sensor_set_config(config) != ESP_OK || temp_sensor_start() != ESP_OK) return cached;
+    auto rc = temp_sensor_read_celsius(&c);
+    temp_sensor_stop();
+    if (rc == ESP_OK && c >= -10 && c <= 80) cached = lroundf(c * 10);
+    else {
+        // A hot die can exceed the default sensor range.
+        config.dac_offset = TSENS_DAC_L0;
+        if (temp_sensor_set_config(config) == ESP_OK && temp_sensor_start() == ESP_OK) {
+            rc = temp_sensor_read_celsius(&c);
+            temp_sensor_stop();
+            if (rc == ESP_OK && c >= 50 && c <= 125) cached = lroundf(c * 10);
+        }
+    }
+    return cached;
+}
 }
 
 void setup() {
@@ -116,6 +144,7 @@ void loop() {
     frame.demoTarget = 50;
     frame.raw = analogRead(inputPin);
     frame.millivolts = analogReadMilliVolts(inputPin);
+    frame.dieDeciC = dieTemperature();
     telemetry->setValue(reinterpret_cast<uint8_t *>(&frame), sizeof(frame));
     telemetry->notify();
     static uint32_t lastPrint = 0;

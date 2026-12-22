@@ -113,11 +113,24 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     var mapStatus by mutableStateOf("")
         private set
     private var filter = MapFilter()
+    var dieC by mutableStateOf<Float?>(null)
+        private set
+    var peakDieC by mutableStateOf<Float?>(null)
+        private set
+    var rssiDbm by mutableStateOf<Int?>(null)
+        private set
     private val bench = BenchBle(app, onSample = { sample ->
         if (ble) record(mapConfig?.let { filter.apply(sample, it) } ?: sample)
     }, onStatus = {
         bleStatus = it
         if (ble) hasSample = false
+    }, onRssi = { rssiDbm = it }, onTemperature = { value ->
+        dieC = value
+        if (value != null) peakDieC = maxOf(peakDieC ?: value, value)
+    }, onReset = {
+        dieC = null
+        peakDieC = null
+        rssiDbm = null
     }, onConfig = { config ->
         mapConfig = config
         mapStatus = if (config == null) "Настройки недоступны. Нужна прошивка 0.4.0 или новее."

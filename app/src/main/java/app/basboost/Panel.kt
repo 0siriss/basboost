@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontStyle
@@ -77,6 +78,7 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
     MaterialTheme(colorScheme = Scheme) {
         BoxWithConstraints(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
             val wide = maxWidth > maxHeight && maxWidth >= 540.dp
+            val stacked = maxWidth < 450.dp * LocalDensity.current.fontScale
             val nav: @Composable () -> Unit = { Navigation(page, wide) { diagnostics = false; page = it } }
             Column(Modifier.fillMaxSize().widthIn(max = 1100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
@@ -93,16 +95,20 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                     }
                 }
                 if (!updatingFirmware && (vm.ble || vm.showUpdateInHeader)) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp)) {
-                        if (vm.ble) Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        if (vm.showUpdateInHeader) {
-                            Text(vm.updateStatus, color = if (vm.busy) Ice else Fire, fontSize = 14.sp,
-                                lineHeight = 18.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                        } else Text(when (vm.mapConfig?.real) {
-                            true -> if (vm.hasSample && !vm.current.validMap) "MPXHZ6400A · Проверьте сигнал АЦП" else "MPXHZ6400A · АЦП GPIO0"
-                            false -> "Симуляция давления · ESP32"
-                            null -> "ESP32 · GPIO0"
-                        }, color = Muted, fontSize = 13.sp)
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            if (vm.ble) Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                            if (vm.showUpdateInHeader) {
+                                Text(vm.updateStatus, color = if (vm.busy) Ice else Fire, fontSize = 14.sp,
+                                    lineHeight = 18.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            } else Text(when (vm.mapConfig?.real) {
+                                true -> if (vm.hasSample && !vm.current.validMap) "MPXHZ6400A · Проверьте сигнал АЦП" else "MPXHZ6400A · АЦП GPIO0"
+                                false -> "Симуляция давления · ESP32"
+                                null -> "ESP32 · GPIO0"
+                            }, color = Muted, fontSize = 13.sp)
+                        }
+                        if (vm.ble && vm.hasSample) LiveIndicators(vm, stacked)
                     }
                 }
                 Box(Modifier.weight(1f).widthIn(max = 1100.dp).fillMaxWidth().padding(horizontal = 14.dp)) {
@@ -177,6 +183,63 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                 dismissButton = { TextButton(onClick = { pending = null }) { Text("Отмена") } })
         }
     }
+}
+
+private fun temperature(value: Float?) = value?.takeIf { it.isFinite() }
+    ?.let { String.format(Locale.forLanguageTag("ru"), "%.1f °C", it) } ?: "— °C"
+
+@Composable
+private fun LiveIndicators(vm: BoostModel, stacked: Boolean) {
+    var details by rememberSaveable { mutableStateOf(false) }
+    val die = vm.dieC?.takeIf { it.isFinite() }
+    val tint = when {
+        die == null -> Muted
+        die >= 85f -> Color(0xffff7777)
+        die >= 70f -> Fire
+        else -> Ice
+    }
+    val rssi = vm.rssiDbm?.takeIf { it in -127..-1 }
+    val signal = rssi?.let { "$it dBm" } ?: "— dBm"
+    val level = when {
+        rssi == null -> 0
+        rssi >= -60 -> 4
+        rssi >= -70 -> 3
+        rssi >= -80 -> 2
+        else -> 1
+    }
+    val readings: @Composable () -> Unit = {
+        Text(temperature(die), color = tint, fontSize = 13.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Canvas(Modifier.size(18.dp, 13.dp)) {
+                val step = size.width / 4f
+                repeat(4) { i ->
+                    val height = size.height * (i + 1) / 4f
+                    drawRect(if (i < level) Ice else Muted.copy(alpha = .32f),
+                        Offset(step * i, size.height - height), Size(step * .68f, height))
+                }
+            }
+            Text(signal, color = if (rssi == null) Muted else White, fontSize = 13.sp,
+                lineHeight = 18.sp, fontWeight = FontWeight.Medium)
+        }
+    }
+    Box(Modifier.heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+        .clickable(role = Role.Button, onClickLabel = "Температура ESP32 и сигнал на телефоне") { details = true }
+        .padding(start = 8.dp), contentAlignment = Alignment.CenterEnd) {
+        if (stacked) Column(horizontalAlignment = Alignment.End) { readings() }
+        else Row(horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically) { readings() }
+    }
+    if (details) AlertDialog(onDismissRequest = { details = false }, title = { Text("ESP32 · BLE") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text("Температура кристалла ESP32", color = White, fontWeight = FontWeight.Bold)
+                Text("Сейчас: ${temperature(die)}", color = tint)
+                Text("Пик за это подключение: ${temperature(vm.peakDieC)}")
+                Spacer(Modifier.height(14.dp))
+                Text("Сигнал на телефоне: $signal", color = White, fontWeight = FontWeight.Bold)
+                Text("Телефон измеряет силу сигнала от ESP32 (RSSI). Чем ближе значение к нулю, тем сильнее сигнал.")
+            }
+        }, confirmButton = { TextButton(onClick = { details = false }) { Text("Закрыть") } })
 }
 
 @Composable
@@ -526,7 +589,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.5.2", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.6.0", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }

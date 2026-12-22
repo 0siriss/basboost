@@ -2,6 +2,12 @@ package app.basboost
 
 import kotlin.math.sin
 
+internal fun decodeDieC(frame: ByteArray): Float? {
+    if (frame.size != 12) return null
+    val deci = (frame[11].toInt() shl 8) or (frame[10].toInt() and 255)
+    return deci.takeIf { it in -100..1250 }?.div(10f)
+}
+
 data class Sample(val bar: Float, val duty: Int, val volts: Float, val target: Float, val raw: Int = 0,
     val sensorVolts: Float = 0f, val absoluteKpa: Float = 0f, val unfilteredBar: Float = 0f,
     val filteredBar: Float = 0f, val validMap: Boolean = false)
