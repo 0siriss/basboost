@@ -27,6 +27,13 @@ data class MapConfig(val real: Boolean = false, val supplyMv: Int = 5000,
     }
 }
 
+// Display stops only: do not alter measured pressure or control validity.
+internal fun gaugePressure(sample: Sample, ble: Boolean): Float = when {
+    ble && !sample.validMap && (sample.raw == 4095 || sample.volts >= 2.5f) -> 2f
+    ble && !sample.validMap && (sample.raw == 0 || sample.volts <= 0f || sample.absoluteKpa < 20f) -> -1f
+    else -> sample.bar.coerceIn(-1f, 2f)
+}
+
 class MapFilter {
     private var previous: Float? = null
     fun apply(s: Sample, c: MapConfig): Sample {

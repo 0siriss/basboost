@@ -52,10 +52,6 @@ private val BoostModel.canBench: Boolean
     get() = benchAvailable && canStart && mapConfig != null && current.validMap &&
         savedTarget in 55..150 && savedTarget % 5 == 0 && savedHz in 10..40 && savedDuty in 5..40
 private const val InvalidMap = "MAP недостоверен · не для управления"
-private val LimitColor = Color(0xffff8580)
-private val BoostModel.lowerLimit: Float
-    get() = (200 - (mapConfig?.atmosphereDeci ?: 1013)) / 1000f
-private fun limitLabel(vm: BoostModel) = "MPXHZ6400A · от ${decimal(vm.lowerLimit)} бар"
 private fun pressureText(value: Float) = if (value.isFinite()) "${decimal(value)} бар" else "—"
 private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, Shape)
 
@@ -429,21 +425,9 @@ private fun lettering() = Paint(Paint.ANTI_ALIAS_FLAG).apply {
 
 @Composable
 private fun Gauge(vm: BoostModel, modifier: Modifier) {
-    if (vm.ble && (vm.mapConfig == null || !vm.current.validMap)) {
-        val reading = vm.current
-        Column(modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center) {
-            Text(if (reading.validMap) "Расчётное давление" else "Экстраполяция · не измерение", color = Muted)
-            Text(pressureText(if (reading.validMap) reading.bar else reading.unfilteredBar), color = White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
-            Text(limitLabel(vm), color = LimitColor, fontSize = 14.sp)
-            if (!reading.validMap) Text(InvalidMap, color = Fire, fontWeight = FontWeight.Bold)
-            if (vm.mapConfig == null) Text("Настройки по умолчанию · не для управления", color = Fire)
-        }
-        return
-    }
     val paint = remember { lettering() }
     val digits = remember { lettering().apply { typeface = Typeface.create("sans-serif", Typeface.BOLD) } }
-    val pressure = vm.current.bar
+    val pressure = gaugePressure(vm.current, vm.ble)
     Canvas(modifier.semantics { contentDescription = "Давление ${decimal(pressure)} бар" }) {
         val sample = vm.current
         val r = min(size.width * .468f, size.height * .523f)
@@ -466,7 +450,6 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
         repeat(90) { i ->
             val a = start + i * sweep / 90
             ring(.94f, a, 1.82f, .096f, when {
-                vm.ble && a < angle(vm.lowerLimit) -> LimitColor.copy(alpha = .45f)
                 a < needle -> Fire
                 a >= angle(1.5f) -> Color(0xff65372a)
                 else -> Edge
@@ -485,13 +468,6 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
                 val label = if (i % 20 == 0) (i / 20 - 1).toString() else (i / 20f - 1f).toString()
                 drawContext.canvas.nativeCanvas.drawText(label,p.x,p.y + paint.textSize*.35f,paint)
             }
-        }
-        if (vm.ble) {
-            val limit = angle(vm.lowerLimit)
-            drawLine(LimitColor, at(limit,.87f), at(limit,1.03f), .018f*r)
-            paint.textSize = r * .083f
-            paint.color = LimitColor.toArgb()
-            drawContext.canvas.nativeCanvas.drawText(limitLabel(vm), hub.x, hub.y+r*.82f, paint)
         }
         if (!vm.ble || vm.autoActive) {
             val goal = angle(if (vm.ble) vm.controlTarget / 100f else sample.target)
@@ -705,7 +681,6 @@ private fun MapSettings(vm: BoostModel, diagnose: () -> Unit) {
         Text("Датчик MPXHZ6400A", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         OutlinedButton(onClick = diagnose, modifier = Modifier.fillMaxWidth()) { Text("Диагностика и график") }
         Text("Параметры можно задать до подключения датчика. Без датчика напряжение GPIO0 случайно — не используйте его для калибровки.", color = Muted, fontSize = 14.sp)
-        Text("Предел MPXHZ6400A: 20 кПа абс. (≈ −0.81 бар при 101.3 кПа). Ниже — только экстраполяция.", color = LimitColor, fontSize = 14.sp)
         Text("Перед дросселем датчик измеряет давление в патрубке, а не во впускном коллекторе.", color = Muted, fontSize = 14.sp)
         val defaults = MapConfig(real = true)
         val base = config ?: defaults
@@ -769,7 +744,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.8.0", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.8.1", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = available, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }
@@ -839,7 +814,6 @@ private fun Diagnostics(vm: BoostModel, back: () -> Unit) {
             config == null -> Text("Нет настроек датчика. Дождитесь ответа платы или обновите прошивку.", color = Muted)
             !s.validMap -> Text("Проверьте подключение и питание датчика.", color = Fire)
         }
-        Text(limitLabel(vm), color = LimitColor, fontSize = 14.sp)
         if (config != null) PressureChart(vm, null, true, Modifier.fillMaxWidth().height(260.dp))
         Text("Не калибруйте датчик при неподключённом входе GPIO0.", color = Muted, fontSize = 14.sp)
     }
@@ -873,10 +847,6 @@ private fun History(vm: BoostModel, diagnose: () -> Unit) {
             Text("Давление, бар", color = Fire, fontSize = 14.sp)
             if (showGoal) Text(if (vm.ble) "Цель расчёта, бар" else "Цель, бар", color = Ice, fontSize = 14.sp)
         }
-        if (vm.ble) {
-            Text(limitLabel(vm), color = LimitColor, fontSize = 13.sp)
-            if (!vm.current.validMap && trace == null) Text("$InvalidMap · экстраполяция: ${pressureText(vm.current.unfilteredBar)}", color = Fire, fontSize = 13.sp)
-        }
         PressureChart(vm, trace, false, Modifier.weight(1f).fillMaxWidth())
     }
 }
@@ -884,8 +854,7 @@ private fun History(vm: BoostModel, diagnose: () -> Unit) {
 private fun historyValue(vm: BoostModel, point: Sample, series: Int): Float = when {
     !vm.ble -> if (series == 0) point.bar else point.target
     series == 1 -> if (vm.autoActive && point.target in .5f..1.5f) point.target else Float.NaN
-    point.validMap -> point.filteredBar
-    else -> Float.NaN
+    else -> gaugePressure(point, true)
 }
 
 @Composable
@@ -919,11 +888,6 @@ private fun PressureChart(vm: BoostModel, trace: FloatArray?, diagnostic: Boolea
                 val x = l + i*(right-l)/4f
                 drawLine(Edge,Offset(x,top),Offset(x,bottom),1.dp.toPx())
                 drawContext.canvas.nativeCanvas.drawText("${i*5-20} с",x,size.height-3.dp.toPx(),paint)
-            }
-            if (vm.ble) {
-                val limit = y(vm.lowerLimit)
-                drawRect(LimitColor.copy(alpha = .09f), Offset(l, limit), Size(right-l, bottom-limit))
-                drawLine(LimitColor, Offset(l, limit), Offset(right, limit), 1.dp.toPx())
             }
             for (series in 1 downTo 0) {
                 if (series == 1 && !diagnostic && vm.ble && !vm.autoActive) continue

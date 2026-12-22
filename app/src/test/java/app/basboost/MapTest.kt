@@ -4,6 +4,16 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class MapTest {
+    @Test fun dialStaysAtStopsWithoutChangingMeasurements() {
+        val low = sample(.05f).copy(bar = -.9f, absoluteKpa = 10f)
+        val high = sample(2.5f).copy(bar = 1.8f, raw = 4095)
+        assertEquals(-1f, gaugePressure(low, true), 0f)
+        assertEquals(2f, gaugePressure(high, true), 0f)
+        assertEquals(2f, gaugePressure(high.copy(validMap = true, bar = 2.6f), true), 0f)
+        assertEquals(-.9f, gaugePressure(low, false), 0f)
+        assertEquals(-.9f, low.bar, 0f)
+        assertFalse(high.validMap)
+    }
     private fun sample(volts: Float) = Sample(-0.2f, 0, volts, 0.5f, 1800)
 
     @Test fun packet() {

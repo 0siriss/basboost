@@ -10,8 +10,8 @@ android {
         applicationId = "app.basboost.demo"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
-        versionName = "0.8.0"
+        versionCode = 11
+        versionName = "0.8.1"
     }
     buildFeatures { compose = true }
     // Keep the installed prototype's signing identity, but disable debugging.
