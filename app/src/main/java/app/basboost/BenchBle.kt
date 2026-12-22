@@ -37,6 +37,9 @@ class BenchBle(
     private val otaId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000003")
     private var replies: Channel<OtaReply>? = null
     private var mtu = 23
+    private var mtuPending = false
+    private val fastId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000005")
+    private var fastReplies: Channel<FastOtaReply>? = null
     private val mapId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000004")
     private var mapPending = false
     private var requested: MapConfig? = null
@@ -67,8 +70,14 @@ class BenchBle(
         val connection = checkNotNull(gatt)
         val c = connection.getService(serviceId)?.getCharacteristic(otaId)
             ?: error("Сначала установите прошивку с OTA по USB")
+        require(bytes.size > FastOta.HEADER) { "Прошивка должна содержать заголовок 108 байт и образ" }
+        val fast = if (compat) null else connection.getService(serviceId)?.getCharacteristic(fastId)
+        if (fast != null) check(fast.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0 &&
+            fast.properties and BluetoothGattCharacteristic.PROPERTY_READ != 0) { "Быстрая OTA не поддерживает запись/чтение" }
         val queue = Channel<OtaReply>(8)
+        val fastQueue = Channel<FastOtaReply>(1)
         replies = queue
+        fastReplies = if (fast != null) fastQueue else null
         var stage = "настройка BLE"
         var offset = 0
         suspend fun reply(kind: OtaOp, wait: Long = 12000): OtaReply? = withTimeoutOrNull(wait) {
@@ -95,9 +104,12 @@ class BenchBle(
         }
         try {
             deadline?.let { main.removeCallbacks(it) }
+            connection.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
             if (!compat && mtu == 23) {
                 progress("согласование размера пакета BLE…")
-                if (connection.requestMtu(247)) reply(OtaOp.MTU, 3000)
+                mtuPending = true
+                try { if (connection.requestMtu(247)) reply(OtaOp.MTU, 3000) }
+                finally { mtuPending = false }
             }
             val chunk = if (compat) 19 else mtu.coerceIn(23, 247) - 4
             stage = "проверка BOOT"
@@ -119,6 +131,56 @@ class BenchBle(
                 val end = minOf(offset + chunk, bytes.size, checkpoint)
                 send(byteArrayOf(2) + bytes.copyOfRange(offset, end))
                 offset = end
+                if (fast != null && offset == FastOta.HEADER) {
+                    checkOtaStatus(status(), 1)
+                    stage = "быстрая передача образа"
+                    val image = bytes.copyOfRange(FastOta.HEADER, bytes.size)
+                    var confirmed = 0
+                    var retries = 0
+                    val started = android.os.SystemClock.elapsedRealtime()
+                    while (confirmed < image.size) {
+                        val endWindow = FastOta.windowEnd(confirmed, image.size, mtu)
+                        var sent = confirmed
+                        while (sent < endWindow) {
+                            val frame = FastOta.frame(image, sent, mtu)
+                            var queued = false
+                            for (attempt in 0 until 100) {
+                                val code = if (Build.VERSION.SDK_INT >= 33) {
+                                    connection.writeCharacteristic(fast, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE)
+                                } else {
+                                    fast.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                                    fast.value = frame
+                                    if (connection.writeCharacteristic(fast)) 0 else -1
+                                }
+                                if (code == 0) { queued = true; break }
+                                delay(20)
+                            }
+                            check(queued) { "Android занят: не удалось отправить пакет. Переподключите BLE" }
+                            sent += frame.size - 4
+                            delay(10) // No-response callbacks are deliberately ignored; busy retries serialize Android operations.
+                        }
+                        var reading = false
+                        for (attempt in 0 until 100) {
+                            if (connection.readCharacteristic(fast)) { reading = true; break }
+                            delay(20)
+                        }
+                        check(reading) { "Android занят: не удалось запросить подтверждение OTA" }
+                        val ack = withTimeoutOrNull(12000) { fastQueue.receive() }
+                            ?: error("Нет подтверждения быстрой OTA за 12 с. Переподключите BLE")
+                        check(ack.status == 0) { "Ошибка чтения быстрой OTA: ${ack.status}" }
+                        val accepted = FastOta.accepted(ack.value, confirmed, sent)
+                        if (accepted < sent) {
+                            check(++retries <= FastOta.RETRIES) { "Потеря пакетов OTA после 5 повторов. Подойдите ближе к плате" }
+                        } else retries = 0
+                        confirmed = accepted
+                        offset = FastOta.HEADER + confirmed
+                        val seconds = ((android.os.SystemClock.elapsedRealtime() - started) / 1000.0).coerceAtLeast(0.001)
+                        val rate = confirmed / seconds
+                        val eta = if (rate > 0) "${((image.size - confirmed) / rate).toLong()} с" else "—"
+                        progress("${confirmed.toLong() * 100 / image.size}% · %.1f КБ/с · ETA %s · пакет %d Б".format(rate / 1024, eta, FastOta.payload(mtu) + 4))
+                    }
+                    break
+                }
                 if (offset >= checkpoint || offset == bytes.size) {
                     checkOtaStatus(status(), 1)
                     stage = "передача образа"
@@ -133,7 +195,14 @@ class BenchBle(
         } catch (e: Exception) {
             throw IllegalStateException("$stage ($offset Б): ${e.message}", e)
         } finally {
+            mtuPending = false
+            if (fastReplies === fastQueue) fastReplies = null
+            fastQueue.close()
             if (replies === queue) replies = null
+            if (gatt === connection) {
+                try { connection.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_BALANCED) }
+                catch (_: RuntimeException) { /* Best effort; preserve original OTA error. */ }
+            }
             if (gatt === connection) armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
         }
     }
@@ -195,7 +264,8 @@ class BenchBle(
 
     private fun callbacks(epoch: Int) = object : BluetoothGattCallback() {
         override fun onMtuChanged(connection: BluetoothGatt, value: Int, status: Int) = dispatch(connection) {
-            mtu = if (status == 0) value.coerceAtLeast(23) else 23
+            if (!mtuPending) return@dispatch
+            mtu = if (status == 0) value.coerceIn(23, 247) else 23
             replies?.trySend(OtaReply(OtaOp.MTU, status))
         }
 
@@ -220,6 +290,7 @@ class BenchBle(
                 requested = null
             }
             if (c.uuid == otaId) replies?.trySend(OtaReply(OtaOp.READ, status, value.singleOrNull()?.toInt()))
+            if (c.uuid == fastId) fastReplies?.trySend(FastOtaReply(status, value.copyOf()))
         }
         private fun dispatch(connection: BluetoothGatt, action: () -> Unit) {
             main.post {
@@ -339,6 +410,9 @@ class BenchBle(
         requested = null
         replies?.close(IllegalStateException("Соединение с ESP32 прервано"))
         replies = null
+        fastReplies?.close(IllegalStateException("Соединение с ESP32 прервано"))
+        fastReplies = null
+        mtuPending = false
         mtu = 23
         running = false
         generation++

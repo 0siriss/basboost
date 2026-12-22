@@ -18,6 +18,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -41,11 +42,20 @@ private fun decimal(value: Float) = String.format(Locale.US, "%.2f", if (abs(val
 private fun bars(hundredths: Int) = "${decimal(hundredths / 100f)} бар"
 private fun mode(boost: Boolean) = if (boost) "BOOST" else "BASE"
 private val BoostModel.showUpdateInHeader: Boolean
-    get() = ble && updateStatus.isNotBlank() && (busy || updateStatus.startsWith("OTA:"))
+    get() = updateStatus.isNotBlank() && (busy || (ble && updateStatus.startsWith("OTA:")))
 private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, Shape)
 
 @Composable
 fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
+    val view = LocalView.current
+    if (vm.busy) {
+        DisposableEffect(view) {
+            val previous = view.keepScreenOn
+            view.keepScreenOn = true
+            onDispose { view.keepScreenOn = previous }
+        }
+    }
+    val updatingFirmware = vm.busy && vm.updateStatus.startsWith("OTA:")
     var page by rememberSaveable { mutableIntStateOf(0) }
     var choosing by rememberSaveable { mutableStateOf(false) }
     val choose = { choosing = true }
@@ -59,7 +69,11 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
         edit = index
     }
     var diagnostics by rememberSaveable(vm.ble, page) { mutableStateOf(false) }
-    BackHandler(page != 0) { if (diagnostics) diagnostics = false else page = 0 }
+    BackHandler(updatingFirmware || page != 0) {
+        if (!updatingFirmware) {
+            if (diagnostics) diagnostics = false else page = 0
+        }
+    }
     MaterialTheme(colorScheme = Scheme) {
         BoxWithConstraints(Modifier.fillMaxSize().background(Ink).safeDrawingPadding()) {
             val wide = maxWidth > maxHeight && maxWidth >= 540.dp
@@ -68,19 +82,19 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                 Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Brand()
-                    if (wide) Box(Modifier.weight(1f).padding(start = 12.dp)) { nav() }
+                    if (wide && !updatingFirmware) Box(Modifier.weight(1f).padding(start = 12.dp)) { nav() }
                     else Spacer(Modifier.weight(1f))
                     val tint = if (vm.ble) Ice else Fire
-                    Box(Modifier.heightIn(min = 48.dp).clickable(role = Role.Button,
+                    Box(Modifier.heightIn(min = 48.dp).clickable(enabled = !updatingFirmware, role = Role.Button,
                         onClickLabel = "Выбрать источник данных", onClick = choose), contentAlignment = Alignment.Center) {
-                        Text(if (vm.ble) "BLE ▾" else "ДЕМО ▾", color = tint, fontSize = 12.sp, fontWeight = FontWeight.Bold,
+                        Text(if (updatingFirmware) "BLE" else if (vm.ble) "BLE ▾" else "ДЕМО ▾", color = tint, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp, modifier = Modifier.background(tint.copy(alpha = .11f), RoundedCornerShape(7.dp))
                                 .padding(horizontal = 9.dp, vertical = 5.dp))
                     }
                 }
-                if (vm.ble) {
+                if (!updatingFirmware && (vm.ble || vm.showUpdateInHeader)) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp)) {
-                        Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        if (vm.ble) Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
                         if (vm.showUpdateInHeader) {
                             Text(vm.updateStatus, color = if (vm.busy) Ice else Fire, fontSize = 14.sp,
                                 lineHeight = 18.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -94,6 +108,16 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                 Box(Modifier.weight(1f).widthIn(max = 1100.dp).fillMaxWidth().padding(horizontal = 14.dp)) {
                     key(vm.ble) {
                         when {
+                            updatingFirmware -> Column(Modifier.align(Alignment.Center).widthIn(max = 540.dp)
+                                .fillMaxWidth().verticalScroll(rememberScrollState()).plate().padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("Обновление ESP32", color = White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                                Text(vm.updateStatus, color = Ice, fontSize = 18.sp, lineHeight = 24.sp,
+                                    fontWeight = FontWeight.Bold, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                                Text("На время обновления показания скрыты. Не отключайте питание платы до перезапуска.",
+                                    color = Muted, fontSize = 14.sp)
+                            }
                             vm.ble && diagnostics -> Diagnostics(vm) { diagnostics = false }
                             page == 2 -> Settings(vm, editor, change, choose) { diagnostics = true }
                             !vm.hasSample -> Text("Ожидание данных…", Modifier.align(Alignment.Center), color = Muted)
@@ -102,7 +126,7 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                         }
                     }
                 }
-                if (!wide) nav()
+                if (!wide && !updatingFirmware) nav()
             }
         }
         if (choosing) {
@@ -502,7 +526,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.4.1", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.5.0", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }
@@ -514,7 +538,7 @@ private fun Updates(vm: BoostModel) {
             Button(onClick = { vm.downloadApk() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
                 Text("Установить APK")
             }
-            Text("Первую прошивку с поддержкой OTA нужно установить через USB. Для обновления по BLE дождитесь данных от платы.",
+            Text("Первую прошивку с поддержкой OTA нужно установить через USB. Для обновления по BLE дождитесь данных от платы. По умолчанию используется быстрый режим, если плата его поддерживает.",
                 color = Muted, fontSize = 14.sp)
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
                 value = vm.compatOta, enabled = !vm.busy, role = Role.Checkbox,
@@ -522,7 +546,7 @@ private fun Updates(vm: BoostModel) {
                 Checkbox(checked = vm.compatOta, onCheckedChange = null, enabled = !vm.busy)
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     Text("Режим совместимости BLE", color = White, fontSize = 15.sp)
-                    Text("Передача медленнее: небольшие пакеты без изменения MTU.", color = Muted, fontSize = 13.sp)
+                    Text("Медленная передача небольшими пакетами. Включите, если обновление прерывается.", color = Muted, fontSize = 13.sp)
                 }
             }
             OutlinedButton(onClick = { confirm = true }, enabled = canFlash, modifier = Modifier.fillMaxWidth()) {
