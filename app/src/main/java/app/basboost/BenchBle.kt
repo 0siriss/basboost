@@ -174,10 +174,7 @@ class BenchBle(
                         } else retries = 0
                         confirmed = accepted
                         offset = FastOta.HEADER + confirmed
-                        val seconds = ((android.os.SystemClock.elapsedRealtime() - started) / 1000.0).coerceAtLeast(0.001)
-                        val rate = confirmed / seconds
-                        val eta = if (rate > 0) "${((image.size - confirmed) / rate).toLong()} с" else "—"
-                        progress("${confirmed.toLong() * 100 / image.size}% · %.1f КБ/с · ETA %s · пакет %d Б".format(rate / 1024, eta, FastOta.payload(mtu) + 4))
+                        progress(FastOta.progressText(confirmed, image.size, android.os.SystemClock.elapsedRealtime() - started, mtu))
                     }
                     break
                 }

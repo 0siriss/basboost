@@ -526,7 +526,7 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.5.0", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.5.2", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }

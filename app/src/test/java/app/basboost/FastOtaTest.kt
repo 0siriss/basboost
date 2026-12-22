@@ -4,6 +4,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class FastOtaTest {
+    @Test fun progressAfterFirstWindowAndAtCompletion() {
+        val size = 1088556 - FastOta.HEADER
+        val first = FastOta.windowEnd(0, size, 247)
+        assertEquals(2028, first + FastOta.HEADER)
+        val text = FastOta.progressText(first, size, 125, 247)
+        assertTrue(text.startsWith("0% · 1920 / 1088448 Б"))
+        assertTrue(text.contains("15,0 КБ/с"))
+        assertTrue(text.endsWith("пакет 244 Б"))
+        assertTrue(FastOta.progressText(size, size, 60000, 23).startsWith("100%"))
+    }
+
     @Test fun packetLimitsAndAbsoluteOffsets() {
         assertEquals(16, FastOta.payload(0))
         assertEquals(240, FastOta.payload(517))
