@@ -24,9 +24,10 @@ void vTaskDelay(int){}
 int lroundf(float x){return int(x+(x<0?-.5f:.5f));}
 float constrain(float x,float low,float high){return x<low?low:x>high?high:x;}
 struct BLECharacteristic {
-    uint8_t p[4];
+    uint8_t p[5];
+    int size=4;
     uint8_t *getData(){return p;}
-    int getLength(){return 4;}
+    int getLength(){return size;}
 };
 struct BLECharacteristicCallbacks {
     virtual void onWrite(BLECharacteristic*){}
@@ -51,8 +52,24 @@ extern "C" int test() {
     rearm();connected=false;tick(10);if(pwm) return 8;
     connected=true; rearm();updating=true;tick(10);if(pwm) return 9;
     updating=false; start.p[2]=41;rearm();if(pwm) return 10;
-    s.onWrite(&preview); Frame f{890,1500};MapSettings m;s.sample(f,m);
+    s.onWrite(&preview); Frame f{890,1500};MapSettings m;tick(150);s.sample(f,m);
     if(f.mode!=2 || f.calculated<=0 || f.duty || pwm) return 11;
     f={};s.sample(f,m);if(f.mode || f.reason!=4 || pwm) return 12;
+    BLECharacteristic bench{{3,25,5,4,100},5};
+    auto enable=[&](){held=false;tick(120);held=true;s.onWrite(&bench);};
+    auto measure=[&](int mv){tick(150);f={mv,1500};s.sample(f,m);};
+    enable();measure(600);if(pwm || f.mode!=3) return 13;
+    for(int i=0;i<12;i++) measure(890);
+    if(!pwm || f.duty!=5 || f.calculated!=5) return 14;
+    measure(1210);if(pwm || f.mode!=3) return 15;
+    measure(1300);if(pwm || f.reason!=5) return 16;
+    enable();measure(890);held=false;tick(10);if(pwm) return 17;
+    enable();measure(890);tick(201);if(pwm) return 18;
+    enable();measure(890);measure(0);if(pwm || f.reason!=4) return 19;
+    enable();measure(890);measure(650);if(pwm || f.reason!=7) return 20;
+    enable();for(int i=0;i<100;i++) measure(890);
+    if(pwm || f.mode!=0 || f.reason!=2) return 21;
+    enable();measure(890);updating=true;tick(10);if(pwm) return 22;
+    updating=false;enable();measure(890);connected=false;tick(10);if(pwm) return 23;
     return 0;
 }

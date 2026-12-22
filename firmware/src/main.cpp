@@ -38,12 +38,17 @@ class MapStore : public BLECharacteristicCallbacks {
     MapSettings active;
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     bool ready = false;
+    bool stored = false;
+    bool writeFailed = false;
 public:
     void begin() {
         ready = prefs.begin("basboost", false);
         MapSettings saved;
         if (ready && prefs.getBytesLength("map") == sizeof(saved) &&
-            prefs.getBytes("map", &saved, sizeof(saved)) == sizeof(saved) && saved.valid()) active = saved;
+            prefs.getBytes("map", &saved, sizeof(saved)) == sizeof(saved) && saved.valid()) {
+            active = saved;
+            stored = saved.real == 1;
+        }
         active.real = 1;
     }
     MapSettings snapshot() {
@@ -53,21 +58,34 @@ public:
         return copy;
     }
     void onRead(BLECharacteristic *c) override {
+        if (writeFailed) {
+            writeFailed = false;
+            uint8_t invalid = 0;
+            c->setValue(&invalid, 1);
+            return;
+        }
         c->setValue(reinterpret_cast<uint8_t*>(&active), sizeof(active));
     }
     void onWrite(BLECharacteristic *c) override {
+        writeFailed = true;
         auto data = c->getValue();
         MapSettings next;
         if (!ready || data.size() != sizeof(next)) return;
         memcpy(&next, data.data(), sizeof(next));
         next.real = 1;
         stopService();
-        if (next.valid() && memcmp(&active, &next, sizeof(next)) &&
-            prefs.putBytes("map", &next, sizeof(next)) == sizeof(next)) {
+        if (!next.valid()) return;
+        if (!stored || memcmp(&active, &next, sizeof(next))) {
+            MapSettings verified;
+            if (prefs.putBytes("map", &next, sizeof(next)) != sizeof(next) ||
+                prefs.getBytes("map", &verified, sizeof(verified)) != sizeof(verified) ||
+                memcmp(&next, &verified, sizeof(next))) return;
             portENTER_CRITICAL(&mux);
             active = next;
+            stored = true;
             portEXIT_CRITICAL(&mux);
         }
+        writeFailed = false;
     }
 } mapStore;
 Callbacks callbacks;
@@ -78,9 +96,9 @@ struct Frame {
     uint16_t duty, millivolts;
     uint16_t target, raw;
     int16_t dieDeciC;
-    uint8_t mode, calculated, reason, sequence;
+    uint8_t mode, calculated, reason, sequence, protocol, reserved;
 };
-static_assert(sizeof(Frame) == 16, "BLE frame size");
+static_assert(sizeof(Frame) == 18, "BLE frame size");
 #include "service.h"
 
 int16_t dieTemperature() {
@@ -158,6 +176,7 @@ void loop() {
         delay(200); return;
     }
     Frame frame{};
+    frame.protocol = 2;
     frame.raw = analogRead(inputPin);
     frame.millivolts = analogReadMilliVolts(inputPin);
     frame.dieDeciC = dieTemperature();

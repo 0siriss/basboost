@@ -416,7 +416,7 @@ class BenchBle(
         private fun receive(connection: BluetoothGatt, characteristic: BluetoothGattCharacteristic, value: ByteArray) =
             dispatch(connection) {
                 if (!subscribed || characteristic !== telemetry) return@dispatch
-                if (value.size != 10 && value.size != 12 && value.size != 16) {
+                if (value.size != 10 && value.size != 12 && value.size != 16 && value.size != 18) {
                     onStatus("Неверный размер кадра BLE: ${value.size}")
                     return@dispatch
                 }

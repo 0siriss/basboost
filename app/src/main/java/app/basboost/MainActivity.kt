@@ -46,6 +46,18 @@ class MainActivity : ComponentActivity() {
 
 class BoostModel(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("demo", 0)
+    private var hzSetting by mutableIntStateOf(prefs.getInt("serviceHz", 25).coerceIn(10,40))
+    private var dutySetting by mutableIntStateOf(prefs.getInt("serviceDuty", 10).coerceIn(5,40))
+    private var targetSetting by mutableIntStateOf(prefs.getInt("serviceTarget", 100).takeIf(::validTarget) ?: 100)
+    var savedHz: Int
+        get() = hzSetting
+        set(value) { require(value in 10..40); hzSetting = value; prefs.edit().putInt("serviceHz", value).apply() }
+    var savedDuty: Int
+        get() = dutySetting
+        set(value) { require(value in 5..40); dutySetting = value; prefs.edit().putInt("serviceDuty", value).apply() }
+    var savedTarget: Int
+        get() = targetSetting
+        set(value) { require(validTarget(value)); targetSetting = value; prefs.edit().putInt("serviceTarget", value).apply() }
     private val demo = Demo()
     private val releases = ReleaseClient(app)
     var busy by mutableStateOf(false)
@@ -57,7 +69,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
 
     private fun update(message: String, block: suspend () -> Unit) {
         if (busy) return
-        if (testActive || autoActive || pendingSequence != null) {
+        if (testActive || autoActive || pendingSequence != null || savingMap) {
             updateStatus = "Сначала остановите сервисный режим"
             return
         }
@@ -81,7 +93,10 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         updateStatus = "Подтвердите установку в Android"
     }
 
-    var compatOta by mutableStateOf(false)
+    private var compatibility by mutableStateOf(prefs.getBoolean("compat", false))
+    var compatOta: Boolean
+        get() = compatibility
+        set(value) { compatibility = value; prefs.edit().putBoolean("compat", value).apply() }
     fun flashFirmware() = update("OTA: загрузка и проверка файла с GitHub…") {
         try {
             val bytes = releases.firmware(checkNotNull(releaseTag))
@@ -92,7 +107,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         }
         updateStatus = "Образ принят. После перезапуска подключитесь заново и проверьте плату."
     }
-    var target by mutableIntStateOf(100)
+    var target by mutableIntStateOf(prefs.getInt("demoTarget", 100).takeIf(::validTarget) ?: 100)
         private set
     var enabled by mutableStateOf(false)
         private set
@@ -131,6 +146,14 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         private set
     var autoActive by mutableStateOf(false)
         private set
+    var benchAvailable by mutableStateOf(false)
+        private set
+    var benchActive by mutableStateOf(false)
+        private set
+    var savingMap by mutableStateOf(false)
+        private set
+    var startPending by mutableStateOf(false)
+        private set
     var calculatedDuty by mutableIntStateOf(0)
         private set
     var controlTarget by mutableIntStateOf(50)
@@ -142,7 +165,9 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         lastFrame = android.os.SystemClock.elapsedRealtime()
         controlAvailable = state != null
         testActive = state?.mode == 1
-        autoActive = state?.mode == 2
+        benchAvailable = state?.supportsBench == true
+        benchActive = state?.mode == 3
+        autoActive = state?.mode == 2 || benchActive
         calculatedDuty = state?.calculated ?: 0
         if (state == null) {
             controlStatus = "Нужна прошивка 0.7.0 и новое подключение BLE"
@@ -151,14 +176,19 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         sequence = state.sequence
         if (pendingSequence == state.sequence || state.reason != 0 && pendingSequence == null) {
             pendingSequence = null
+            startPending = false
             controlStatus = when (state.reason) {
                 1 -> "Отпустите BOOT и зажмите снова перед тестом"
                 2 -> "Тест завершён. Выход выключен"
                 3 -> "Команда отклонена платой"
-                4 -> "Расчёт остановлен: сигнал вне диапазона"
+                4 -> "Сигнал MAP вне диапазона. Выход выключен"
+                5 -> "Достигнут аварийный предел. Выход выключен"
+                6 -> "Нет свежего замера MAP. Выход выключен"
+                7 -> "Резкий сброс давления. Выход выключен"
                 else -> when (state.mode) {
                     1 -> "Идёт тест. Отпустите BOOT для остановки"
                     2 -> "Расчёт на ESP32. Выход выключен"
+                    3 -> "Стенд: автоматический ШИМ на GPIO4. Отпустите BOOT для остановки"
                     else -> "Выход выключен"
                 }
             }
@@ -178,6 +208,11 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         dieC = value
         if (value != null) peakDieC = maxOf(peakDieC ?: value, value)
     }, onReset = {
+        if (savingMap) mapStatus = "Запись не подтверждена. Переподключитесь и проверьте параметры."
+        savingMap = false
+        startPending = false
+        benchActive = false
+        benchAvailable = false
         pendingSequence = null
         controlAvailable = false
         controlStatus = ""
@@ -190,7 +225,9 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     }, onConfig = { config ->
         mapConfig = config?.copy(real = true)
         mapStatus = if (config == null) "Настройки недоступны. Нужна прошивка 0.4.0 или новее."
+            else if (savingMap) "Сохранено на ESP32. Параметры прочитаны обратно и совпадают."
             else "Настройки считаны с ESP32"
+        savingMap = false
         filter = MapFilter()
         samples.clear()
         peak = 0f
@@ -198,26 +235,32 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     })
 
     fun saveMap(config: MapConfig) {
-        if (busy || !ble || !hasSample || testActive || autoActive || pendingSequence != null) return
-        mapStatus = if (runCatching { bench.saveMap(config) }.getOrDefault(false))
+        if (busy || savingMap || !ble || !hasSample || testActive || autoActive || pendingSequence != null) return
+        savingMap = runCatching { bench.saveMap(config) }.getOrDefault(false)
+        mapStatus = if (savingMap)
             "Сохранение и проверка…" else "Запись недоступна. Проверьте соединение и настройки."
     }
 
     fun startTest(hz: Int, duty: Int) = sendControl(1, hz, duty)
     fun startAuto(target: Int) = sendControl(2, target, 0)
+    fun startBench(target: Int, hz: Int, duty: Int) {
+        if (benchAvailable && current.validMap && mapConfig != null && !savingMap)
+            sendControl(3, hz, duty, target)
+    }
     fun stopControl() = sendControl(0, 0, 0)
 
-    private fun sendControl(mode: Int, a: Int, b: Int) {
-        if (mode != 0 && (busy || !controlAvailable || !hasSample || pendingSequence != null ||
+    private fun sendControl(mode: Int, a: Int, b: Int, goal: Int = 0) {
+        if (mode != 0 && (busy || savingMap || !controlAvailable || !hasSample || pendingSequence != null ||
                 android.os.SystemClock.elapsedRealtime() - lastFrame > 500 || testActive || autoActive)) return
-        val next = (sequence + 1) and 255
-        val sent = runCatching { bench.command(servicePacket(mode, a, b, next)) }.getOrDefault(false)
+        val next = ((pendingSequence ?: sequence) + 1) and 255
+        val sent = runCatching { bench.command(servicePacket(mode, a, b, next, goal)) }.getOrDefault(false)
         if (!sent) {
             controlStatus = "Не отправлено. Отпустите BOOT и повторите."
             if (mode == 0) bench.stop()
             return
         }
         pendingSequence = next
+        startPending = mode != 0
         controlStatus = "Ожидаем подтверждение ESP32…"
         viewModelScope.launch {
             delay(1800)
@@ -274,6 +317,7 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
     fun applyTarget(value: Int, enabled: Boolean) {
         require(validTarget(value))
         target = value
+        prefs.edit().putInt("demoTarget", value).apply()
         this.enabled = enabled
     }
 

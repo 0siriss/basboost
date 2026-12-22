@@ -4,6 +4,13 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ServiceTest {
+    @Test fun benchRequiresNewProtocolAndBoundedTarget() {
+        val frame = ByteArray(12) + byteArrayOf(3,10,0,9,2,0)
+        assertEquals(ServiceState(3,10,0,9,true), ServiceState.decode(frame))
+        assertNull(ServiceState.decode(frame.copyOf(16)))
+        assertArrayEquals(byteArrayOf(3,25,10,9,100), servicePacket(3,25,10,9,100))
+        for (t in listOf(0,50,51,155)) assertThrows(IllegalArgumentException::class.java) { servicePacket(3,25,10,9,t) }
+    }
     @Test fun packetLimits() {
         assertArrayEquals(byteArrayOf(1,25,10,-1), servicePacket(1,25,10,255))
         assertArrayEquals(byteArrayOf(2,-106,0,0), servicePacket(2,150,0,0))

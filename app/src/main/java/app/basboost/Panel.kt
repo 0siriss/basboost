@@ -44,15 +44,26 @@ private fun bars(hundredths: Int) = "${decimal(hundredths / 100f)} бар"
 private fun mode(boost: Boolean) = if (boost) "BOOST" else "BASE"
 private val BoostModel.showUpdateInHeader: Boolean
     get() = updateStatus.isNotBlank() && (busy || (ble && updateStatus.startsWith("OTA:")))
+private val BoostModel.idle: Boolean
+    get() = !busy && !savingMap && !startPending && !testActive && !autoActive && !benchActive
 private val BoostModel.canStart: Boolean
-    get() = ble && hasSample && controlAvailable && !busy && !testActive && !autoActive
-private const val InvalidMap = "Вне диапазона · не для управления"
+    get() = ble && hasSample && controlAvailable && idle
+private val BoostModel.canBench: Boolean
+    get() = benchAvailable && canStart && mapConfig != null && current.validMap &&
+        savedTarget in 55..150 && savedTarget % 5 == 0 && savedHz in 10..40 && savedDuty in 5..40
+private const val InvalidMap = "MAP недостоверен · не для управления"
+private val LimitColor = Color(0xffff8580)
+private val BoostModel.lowerLimit: Float
+    get() = (200 - (mapConfig?.atmosphereDeci ?: 1013)) / 1000f
+private fun limitLabel(vm: BoostModel) = "MPXHZ6400A · от ${decimal(vm.lowerLimit)} бар"
+private fun pressureText(value: Float) = if (value.isFinite()) "${decimal(value)} бар" else "—"
 private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, Shape)
 
 @Composable
 fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
     val view = LocalView.current
-    if (vm.busy) {
+    val driving = vm.testActive || vm.benchActive || vm.startPending
+    if (vm.busy || driving) {
         DisposableEffect(view) {
             val previous = view.keepScreenOn
             view.keepScreenOn = true
@@ -62,7 +73,7 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
     val updatingFirmware = vm.busy && vm.updateStatus.startsWith("OTA:")
     var page by rememberSaveable { mutableIntStateOf(0) }
     var choosing by rememberSaveable { mutableStateOf(false) }
-    val choose = { if (!vm.testActive) choosing = true }
+    val choose = { if (vm.idle) choosing = true }
     // -1 edits the BOOST target; non-negative indices edit stored presets.
     var edit by rememberSaveable(vm.ble) { mutableIntStateOf(-2) }
     var draft by rememberSaveable { mutableIntStateOf(100) }
@@ -74,10 +85,10 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
     }
     var diagnostics by rememberSaveable(vm.ble, page) { mutableStateOf(false) }
     var service by rememberSaveable(vm.ble, page) { mutableStateOf(false) }
-    BackHandler(updatingFirmware || page != 0 || vm.testActive) {
+    BackHandler(updatingFirmware || page != 0 || driving || vm.autoActive) {
         if (!updatingFirmware) {
             when {
-                vm.testActive -> vm.stopControl()
+                driving || vm.autoActive -> vm.stopControl()
                 service -> service = false
                 diagnostics -> diagnostics = false
                 else -> page = 0
@@ -90,17 +101,18 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
             val stacked = maxWidth < 450.dp * LocalDensity.current.fontScale
             val nav: @Composable () -> Unit = { Navigation(page, wide) { service = false; diagnostics = false; page = it } }
             Column(Modifier.fillMaxSize().widthIn(max = 1100.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                if (vm.testActive) {
+                if (driving || vm.autoActive) {
                     Button(onClick = { vm.stopControl() }, modifier = Modifier.fillMaxWidth().padding(8.dp).heightIn(min = 52.dp)) {
-                        Text("СТОП · Отпустите BOOT", fontWeight = FontWeight.Bold)
+                        Text(if (driving) "СТОП · Отпустите BOOT" else "СТОП · Остановить расчёт", fontWeight = FontWeight.Bold)
                     }
-                } else Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
+                }
+                if (!driving && !vm.autoActive) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 54.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     Brand()
                     if (wide && !updatingFirmware) Box(Modifier.weight(1f).padding(start = 12.dp)) { nav() }
                     else Spacer(Modifier.weight(1f))
                     val tint = if (vm.ble) Ice else Fire
-                    Box(Modifier.heightIn(min = 48.dp).clickable(enabled = !updatingFirmware, role = Role.Button,
+                    Box(Modifier.heightIn(min = 48.dp).clickable(enabled = vm.idle, role = Role.Button,
                         onClickLabel = "Выбрать источник данных", onClick = choose), contentAlignment = Alignment.Center) {
                         Text(if (updatingFirmware) "BLE" else if (vm.ble) "BLE ▾" else "ДЕМО ▾", color = tint, fontSize = 12.sp, fontWeight = FontWeight.Bold,
                             letterSpacing = 1.sp, modifier = Modifier.background(tint.copy(alpha = .11f), RoundedCornerShape(7.dp))
@@ -117,7 +129,7 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                                     lineHeight = 18.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             } else Text("MPXHZ6400A · АЦП GPIO0", color = Muted, fontSize = 13.sp)
                         }
-                        if (vm.ble && vm.hasSample && !vm.testActive) LiveIndicators(vm, stacked)
+                        if (vm.ble && vm.hasSample && !driving && !vm.autoActive) LiveIndicators(vm, stacked)
                     }
                 }
                 Box(Modifier.weight(1f).widthIn(max = 1100.dp).fillMaxWidth().padding(horizontal = 14.dp)) {
@@ -142,10 +154,10 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                         }
                     }
                 }
-                if (!wide && !updatingFirmware && !vm.testActive) nav()
+                if ((!wide || vm.autoActive) && !updatingFirmware && !driving) nav()
             }
         }
-        if (choosing && !vm.testActive) {
+        if (choosing && vm.idle) {
             AlertDialog(onDismissRequest = { choosing = false }, title = { Text("Источник данных") },
                 text = {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
@@ -421,8 +433,9 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
         val reading = vm.current
         Column(modifier.verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center) {
-            Text("Расчётное давление", color = Muted)
-            Text("${decimal(reading.bar)} бар", color = White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+            Text(if (reading.validMap) "Расчётное давление" else "Экстраполяция · не измерение", color = Muted)
+            Text(pressureText(if (reading.validMap) reading.bar else reading.unfilteredBar), color = White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+            Text(limitLabel(vm), color = LimitColor, fontSize = 14.sp)
             if (!reading.validMap) Text(InvalidMap, color = Fire, fontWeight = FontWeight.Bold)
             if (vm.mapConfig == null) Text("Настройки по умолчанию · не для управления", color = Fire)
         }
@@ -453,6 +466,7 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
         repeat(90) { i ->
             val a = start + i * sweep / 90
             ring(.94f, a, 1.82f, .096f, when {
+                vm.ble && a < angle(vm.lowerLimit) -> LimitColor.copy(alpha = .45f)
                 a < needle -> Fire
                 a >= angle(1.5f) -> Color(0xff65372a)
                 else -> Edge
@@ -471,6 +485,13 @@ private fun Gauge(vm: BoostModel, modifier: Modifier) {
                 val label = if (i % 20 == 0) (i / 20 - 1).toString() else (i / 20f - 1f).toString()
                 drawContext.canvas.nativeCanvas.drawText(label,p.x,p.y + paint.textSize*.35f,paint)
             }
+        }
+        if (vm.ble) {
+            val limit = angle(vm.lowerLimit)
+            drawLine(LimitColor, at(limit,.87f), at(limit,1.03f), .018f*r)
+            paint.textSize = r * .083f
+            paint.color = LimitColor.toArgb()
+            drawContext.canvas.nativeCanvas.drawText(limitLabel(vm), hub.x, hub.y+r*.82f, paint)
         }
         if (!vm.ble || vm.autoActive) {
             val goal = angle(if (vm.ble) vm.controlTarget / 100f else sample.target)
@@ -500,7 +521,7 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
     Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState())
         .padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("Настройки", color = White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
-        Row(Modifier.fillMaxWidth().plate().clickable(role = Role.Button, onClick = choose)
+        Row(Modifier.fillMaxWidth().plate().clickable(enabled = vm.idle, role = Role.Button, onClick = choose)
             .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Источник данных", color = Muted, fontSize = 13.sp)
@@ -510,7 +531,7 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
         }
         if (vm.ble) {
             OutlinedButton(onClick = service, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                Text("Сервис · Тест клапана и расчёт ШИМ  ›")
+                Text("Сервис · Расчёт, стенд и тест клапана  ›")
             }
             MapSettings(vm, diagnose)
         }
@@ -543,55 +564,106 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
 
 @Composable
 private fun Service(vm: BoostModel, back: () -> Unit) {
-    var hz by rememberSaveable { mutableIntStateOf(25) }
-    var duty by rememberSaveable { mutableIntStateOf(10) }
-    var target by rememberSaveable { mutableIntStateOf(100) }
+    val hz = vm.savedHz
+    val duty = vm.savedDuty
+    val target = vm.savedTarget
+    val editable = vm.idle
     val ready = vm.canStart
     val canCalculate = ready && vm.mapConfig != null && vm.current.validMap
     var confirm by remember(ready) { mutableStateOf(false) }
-    Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(bottom = 16.dp),
+    var benchConfirm by remember(vm.canBench, vm.mapConfig, hz, duty, target) { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    LaunchedEffect(vm.autoActive, vm.testActive, vm.startPending) {
+        if (vm.autoActive || vm.testActive || vm.startPending) scroll.scrollTo(0)
+    }
+    Column(Modifier.widthIn(max = 560.dp).fillMaxWidth().verticalScroll(scroll).padding(bottom = 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("Сервис", Modifier.weight(1f), color = White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-            TextButton(onClick = back) { Text("Назад") }
+            if (!vm.benchActive && !vm.testActive && !vm.startPending) TextButton(onClick = back) { Text("Назад") }
         }
         val note = when {
             !vm.hasSample -> "Нет свежих данных от ESP32."
             !vm.controlAvailable -> "Сервис недоступен. Проверьте подключение и прошивку в настройках."
+            vm.savingMap -> "Идёт проверка настроек MAP на ESP32."
             vm.busy -> "Дождитесь завершения операции."
             else -> null
         }
         if (note != null) Text(note, color = Fire)
         if (vm.controlStatus.isNotBlank()) Text(vm.controlStatus, color = Ice,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        if (vm.startPending) return@Column
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("Расчёт ШИМ · без выхода", color = Ice, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Text("ESP32 рассчитывает заполнение по давлению MAP. Сигнал на клапан не подаётся.", color = Muted, fontSize = 14.sp)
+            Text(when {
+                vm.benchActive -> "Стенд · управление по MAP"
+                vm.testActive -> "Тест клапана · 2 с"
+                vm.autoActive -> "Расчёт ШИМ · без выхода"
+                else -> "Давление и цель"
+            }, color = if (vm.benchActive || vm.testActive) Fire else Ice, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             if (vm.hasSample) {
                 val reading = vm.current
-                DiagnosticRow("Давление MAP", "${decimal(reading.bar)} бар", White)
+                DiagnosticRow(if (reading.validMap) "Давление MAP" else "Экстраполяция",
+                    pressureText(if (reading.validMap) reading.bar else reading.unfilteredBar), White)
                 if (!reading.validMap) Text(InvalidMap, color = Fire)
                 if (vm.mapConfig == null) Text("Настройки по умолчанию · не для управления", color = Fire)
             }
             if (vm.autoActive) {
-                DiagnosticRow("Цель расчёта", bars(vm.controlTarget), White)
+                DiagnosticRow("Цель", bars(vm.controlTarget), White)
                 DiagnosticRow("Расчёт ШИМ", if (vm.hasSample && vm.current.validMap) "${vm.calculatedDuty} %" else "—", Ice)
                 DiagnosticRow("Выход ESP32", if (vm.hasSample && vm.controlAvailable) "${vm.current.duty} %" else "—", White)
-                OutlinedButton(onClick = { vm.stopControl() }, modifier = Modifier.fillMaxWidth()) { Text("Остановить расчёт") }
+                if (vm.benchActive) {
+                    Text("$hz Гц · не более $duty % · до 15 с. Ниже +0.10 бар выход выключен. Для остановки отпустите BOOT.", color = Fire)
+                }
+            } else if (vm.testActive) {
+                DiagnosticRow("Выход ESP32", if (vm.hasSample) "${vm.current.duty} %" else "—", Fire)
             } else {
-                ServiceValue("Цель · 0.50–1.50 бар · шаг 0.05", target, 50..150, 5, bars(target), canCalculate) { target = it }
+                ServiceValue("Цель · 0.55–1.50 бар · шаг 0.05", target, 55..150, 5, bars(target), editable) { vm.savedTarget = it }
+                Text("Расчёт ШИМ по MAP без сигнала на клапан.", color = Muted, fontSize = 14.sp)
                 OutlinedButton(onClick = { if (vm.canStart && vm.mapConfig != null && vm.current.validMap) vm.startAuto(target) },
                     enabled = canCalculate, modifier = Modifier.fillMaxWidth()) { Text("Начать расчёт") }
             }
         }
+        if (vm.autoActive || vm.testActive) return@Column
+        Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("ШИМ · стенд и тест", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            ServiceValue("Частота · 10–40 Гц", hz, 10..40, 1, "$hz Гц", editable) { vm.savedHz = it }
+            ServiceValue("Предел на стенде / заполнение в тесте · 5–40 %", duty, 5..40, 1, "$duty %", editable) { vm.savedDuty = it }
+            Text("На телефоне сохранено: ${bars(target)} · $hz Гц · $duty %. Разрешение на запуск не сохраняется.", color = Ice, fontSize = 14.sp)
+        }
+        Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Стенд · управление по MAP", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("ESP32 меняет ШИМ по давлению. Ниже +0.10 бар сигнал на клапан не подаётся.", color = Muted, fontSize = 14.sp)
+            Text("Реальный выход · до 15 с. Только на изолированном пневмостенде без двигателя. Удерживайте BOOT всё время.", color = Fire, fontSize = 14.sp)
+            if (vm.hasSample && !vm.benchAvailable) Text("Для стенда нужна прошивка с поддержкой управления по MAP.", color = Muted)
+            Button(onClick = { benchConfirm = true }, enabled = vm.canBench, modifier = Modifier.fillMaxWidth()) { Text("Подготовить стенд") }
+        }
         Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Тест клапана · 2 с", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text("Реальный выход ШИМ. Только на изолированном стенде, без автомобиля.", color = Fire, fontSize = 14.sp)
-            if (vm.testActive) DiagnosticRow("Выход ESP32", if (vm.hasSample) "${vm.current.duty} %" else "—", Fire)
-            ServiceValue("Частота · 10–40 Гц", hz, 10..40, 1, "$hz Гц", ready) { hz = it }
-            ServiceValue("Заполнение · 5–40 %", duty, 5..40, 1, "$duty %", ready) { duty = it }
+            Text("$hz Гц · $duty %", color = White)
             Button(onClick = { confirm = true }, enabled = ready, modifier = Modifier.fillMaxWidth()) { Text("Подготовить тест") }
         }
+    }
+    if (benchConfirm && vm.canBench) {
+        var checked by remember { mutableStateOf(false) }
+        AlertDialog(onDismissRequest = { benchConfirm = false }, title = { Text("Запустить стенд?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("Цель ${bars(target)} · $hz Гц · до $duty %", color = Fire, fontWeight = FontWeight.Bold)
+                    Text("Ниже +0.10 бар выход выключен. При росте давления клапан может включиться.")
+                    Text("На работающей ESP32 нажмите физическую кнопку BOOT до запуска и удерживайте весь тест (до 15 с). Для остановки отпустите BOOT или нажмите СТОП.")
+                    Row(Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) { checked = it }.heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked, onCheckedChange = null)
+                        Text("Подтверждаю: пневмостенд изолирован, двигатель не подключён. Проверены полярность и высокий активный уровень, защитный диод, общая земля и делитель MAP.", Modifier.padding(start = 10.dp), color = White)
+                    }
+                }
+            }, dismissButton = { TextButton(onClick = { benchConfirm = false }) { Text("Отмена") } },
+            confirmButton = { Button(enabled = checked, onClick = {
+                benchConfirm = false
+                if (checked && vm.canBench && target == vm.savedTarget && hz == vm.savedHz && duty == vm.savedDuty)
+                    vm.startBench(target, hz, duty)
+            }) { Text("Запустить · до 15 с") } })
     }
     if (confirm && ready) {
         var checked by remember { mutableStateOf(false) }
@@ -632,44 +704,42 @@ private fun MapSettings(vm: BoostModel, diagnose: () -> Unit) {
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Датчик MPXHZ6400A", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
         OutlinedButton(onClick = diagnose, modifier = Modifier.fillMaxWidth()) { Text("Диагностика и график") }
-        if (config == null) {
-            Text("Ожидаем настройки от платы. Если они не появятся, обновите прошивку до 0.4.0 или новее.",
-                color = Muted, fontSize = 14.sp)
-        } else key(config) {
-            var supply by rememberSaveable { mutableStateOf(config.supplyMv.toString()) }
-            var ratio by rememberSaveable { mutableStateOf(config.ratioMilli.toString()) }
-            var offset by rememberSaveable { mutableStateOf(config.offsetMv.toString()) }
-            var atmosphere by rememberSaveable { mutableStateOf(config.atmosphereDeci.toString()) }
-            var filter by rememberSaveable { mutableStateOf(config.filterMs.toString()) }
-            val available = vm.hasSample && !vm.busy && !vm.testActive && !vm.autoActive
-            var connected by remember(available) { mutableStateOf(false) }
-            Text("Не калибруйте датчик при неподключённом входе GPIO0: напряжение может меняться произвольно.",
-                color = Fire, fontSize = 14.sp)
-            Row(Modifier.fillMaxWidth().toggleable(connected, enabled = available, role = Role.Checkbox) { connected = it }
-                .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = connected, onCheckedChange = null, enabled = available)
-                Text("Датчик подключён через делитель", Modifier.padding(start = 12.dp), color = White)
-            }
-            val editable = connected && available
-            val a = MapNumber("Питание, мВ", supply, 4750..5250, editable) { supply = it }
-            val b = MapNumber("Делитель × 1000", ratio, 1000..4000, editable) { ratio = it }
-            val c = MapNumber("Смещение, мВ", offset, -500..500, editable) { offset = it }
-            val d = MapNumber("Атмосфера, 0.1 кПа", atmosphere, 700..1100, editable) { atmosphere = it }
-            val e = MapNumber("Фильтр, мс", filter, 0..2000, editable) { filter = it }
-            val draft = when {
-                editable && a != null && b != null && c != null && d != null && e != null ->
-                    MapConfig(true, a, b, c, d, e)
-                else -> null
-            }
-            Button(onClick = {
-                if (draft != null && vm.mapConfig == config && vm.hasSample && !vm.busy && !vm.testActive && !vm.autoActive) {
-                    connected = false
-                    vm.saveMap(draft)
-                }
-            }, enabled = vm.hasSample && !vm.busy && draft != null && draft != config,
-                modifier = Modifier.fillMaxWidth()) { Text("Сохранить на плате") }
+        Text("Параметры можно задать до подключения датчика. Без датчика напряжение GPIO0 случайно — не используйте его для калибровки.", color = Muted, fontSize = 14.sp)
+        Text("Предел MPXHZ6400A: 20 кПа абс. (≈ −0.81 бар при 101.3 кПа). Ниже — только экстраполяция.", color = LimitColor, fontSize = 14.sp)
+        Text("Перед дросселем датчик измеряет давление в патрубке, а не во впускном коллекторе.", color = Muted, fontSize = 14.sp)
+        val defaults = MapConfig(real = true)
+        val base = config ?: defaults
+        if (config == null) Text("Значения по умолчанию · параметры платы не считаны", color = Fire)
+        else Text("На ESP32: ${config.supplyMv} мВ · ×${config.ratioMilli / 1000f} · ${config.offsetMv} мВ · ${config.atmosphereDeci / 10f} кПа · ${config.filterMs} мс", color = Ice, fontSize = 14.sp)
+        var supply by rememberSaveable { mutableStateOf<String?>(null) }
+        var ratio by rememberSaveable { mutableStateOf<String?>(null) }
+        var offset by rememberSaveable { mutableStateOf<String?>(null) }
+        var atmosphere by rememberSaveable { mutableStateOf<String?>(null) }
+        var filter by rememberSaveable { mutableStateOf<String?>(null) }
+        val editable = vm.idle
+        val a = MapNumber("Питание, мВ", supply ?: base.supplyMv.toString(), 4750..5250, editable) { supply = it }
+        val b = MapNumber("Делитель × 1000", ratio ?: base.ratioMilli.toString(), 1000..4000, editable) { ratio = it }
+        val c = MapNumber("Смещение, мВ", offset ?: base.offsetMv.toString(), -500..500, editable) { offset = it }
+        val d = MapNumber("Атмосфера, 0.1 кПа", atmosphere ?: base.atmosphereDeci.toString(), 700..1100, editable) { atmosphere = it }
+        val e = MapNumber("Фильтр, мс", filter ?: base.filterMs.toString(), 0..2000, editable) { filter = it }
+        val draft = if (a != null && b != null && c != null && d != null && e != null) MapConfig(true, a, b, c, d, e) else null
+        val available = editable && vm.ble && vm.hasSample && draft != null
+        var confirm by remember(available, config, draft) { mutableStateOf(false) }
+        if (draft != config && config != null && !vm.savingMap) Text("Изменения не сохранены", color = Fire, fontSize = 14.sp)
+        if (!vm.hasSample) Text("Для записи дождитесь связи с ESP32. Датчик не требуется.", color = Muted)
+        Button(onClick = { confirm = true }, enabled = available, modifier = Modifier.fillMaxWidth()) {
+            Text("Сохранить и проверить на ESP32")
         }
-        if (vm.mapStatus.isNotBlank()) Text(vm.mapStatus, color = Ice, fontSize = 14.sp,
+        if (confirm && available && draft != null) {
+            AlertDialog(onDismissRequest = { confirm = false }, title = { Text(if (draft == defaults) "Записать значения по умолчанию?" else "Записать настройки MAP?") },
+                text = { Text("Питание: ${draft.supplyMv} мВ\nДелитель: ×${draft.ratioMilli / 1000f}\nСмещение: ${draft.offsetMv} мВ\nАтмосфера: ${draft.atmosphereDeci / 10f} кПа\nФильтр: ${draft.filterMs} мс\n\nПосле записи приложение считает параметры с ESP32 и сверит их.", Modifier.verticalScroll(rememberScrollState())) },
+                dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
+                confirmButton = { Button(onClick = {
+                    confirm = false
+                    if (vm.mapConfig == config && vm.ble && vm.hasSample && vm.idle) vm.saveMap(draft)
+                }) { Text("Записать на ESP32") } })
+        }
+        if (vm.mapStatus.isNotBlank() && (vm.savingMap || draft == config || !vm.mapStatus.startsWith("Сохранено"))) Text(vm.mapStatus, color = Ice, fontSize = 14.sp,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
 }
@@ -694,12 +764,13 @@ private fun MapNumber(label: String, value: String, range: IntRange, enabled: Bo
 @Composable
 private fun Updates(vm: BoostModel) {
     val tag = vm.releaseTag
-    val canFlash = vm.ble && vm.hasSample && !vm.busy && !vm.testActive && !vm.autoActive
+    val available = vm.idle
+    val canFlash = vm.ble && vm.hasSample && available
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.7.0", color = Muted, fontSize = 14.sp)
-        OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+        Text("Приложение BasBoost 0.8.0", color = Muted, fontSize = 14.sp)
+        OutlinedButton(onClick = { vm.checkRelease() }, enabled = available, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }
         if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -707,15 +778,15 @@ private fun Updates(vm: BoostModel) {
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (tag != null) {
             Text("Релиз $tag", color = White, fontWeight = FontWeight.Bold)
-            Button(onClick = { vm.downloadApk() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
+            Button(onClick = { vm.downloadApk() }, enabled = available, modifier = Modifier.fillMaxWidth()) {
                 Text("Установить APK")
             }
             Text("Первую прошивку с поддержкой OTA нужно установить через USB. Для обновления по BLE дождитесь данных от платы. По умолчанию используется быстрый режим, если плата его поддерживает.",
                 color = Muted, fontSize = 14.sp)
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
-                value = vm.compatOta, enabled = !vm.busy, role = Role.Checkbox,
+                value = vm.compatOta, enabled = available, role = Role.Checkbox,
                 onValueChange = { vm.compatOta = it }), verticalAlignment = Alignment.CenterVertically) {
-                Checkbox(checked = vm.compatOta, onCheckedChange = null, enabled = !vm.busy)
+                Checkbox(checked = vm.compatOta, onCheckedChange = null, enabled = available)
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     Text("Режим совместимости BLE", color = White, fontSize = 15.sp)
                     Text("Медленная передача небольшими пакетами. Включите, если обновление прерывается.", color = Muted, fontSize = 13.sp)
@@ -733,7 +804,7 @@ private fun Updates(vm: BoostModel) {
             dismissButton = { TextButton(onClick = { confirm = false }) { Text("Отмена") } },
             confirmButton = { Button(onClick = {
                 confirm = false
-                if (vm.ble && vm.hasSample && !vm.busy && !vm.testActive && !vm.autoActive && vm.releaseTag == tag) vm.flashFirmware()
+                if (vm.ble && vm.hasSample && vm.idle && vm.releaseTag == tag) vm.flashFirmware()
             }) { Text("Подтверждаю, обновить") } })
     }
 }
@@ -761,13 +832,14 @@ private fun Diagnostics(vm: BoostModel, back: () -> Unit) {
             if (config == null) Text("Настройки по умолчанию · не для управления", color = Fire)
             DiagnosticRow("Расчётное напряжение датчика", reading(s.sensorVolts, "В"), White)
             DiagnosticRow("Абсолютное давление", reading(s.absoluteKpa, "кПа"), White)
-            DiagnosticRow("До фильтра · пунктир", reading(s.unfilteredBar, "бар"), Ice)
-            DiagnosticRow("После фильтра · линия", reading(s.filteredBar, "бар"), Fire)
+            DiagnosticRow(if (s.validMap) "До фильтра · пунктир" else "Экстраполяция", reading(s.unfilteredBar, "бар"), Ice)
+            DiagnosticRow("После фильтра · линия", if (s.validMap) reading(s.filteredBar, "бар") else "—", Fire)
         }
         when {
             config == null -> Text("Нет настроек датчика. Дождитесь ответа платы или обновите прошивку.", color = Muted)
             !s.validMap -> Text("Проверьте подключение и питание датчика.", color = Fire)
         }
+        Text(limitLabel(vm), color = LimitColor, fontSize = 14.sp)
         if (config != null) PressureChart(vm, null, true, Modifier.fillMaxWidth().height(260.dp))
         Text("Не калибруйте датчик при неподключённом входе GPIO0.", color = Muted, fontSize = 14.sp)
     }
@@ -801,6 +873,10 @@ private fun History(vm: BoostModel, diagnose: () -> Unit) {
             Text("Давление, бар", color = Fire, fontSize = 14.sp)
             if (showGoal) Text(if (vm.ble) "Цель расчёта, бар" else "Цель, бар", color = Ice, fontSize = 14.sp)
         }
+        if (vm.ble) {
+            Text(limitLabel(vm), color = LimitColor, fontSize = 13.sp)
+            if (!vm.current.validMap && trace == null) Text("$InvalidMap · экстраполяция: ${pressureText(vm.current.unfilteredBar)}", color = Fire, fontSize = 13.sp)
+        }
         PressureChart(vm, trace, false, Modifier.weight(1f).fillMaxWidth())
     }
 }
@@ -828,7 +904,7 @@ private fun PressureChart(vm: BoostModel, trace: FloatArray?, diagnostic: Boolea
             val top = 10.dp.toPx(); val bottom = size.height - 25.dp.toPx()
             if (bottom <= top || n == 0) return@Canvas
             val high = if (diagnostic) 3.5f else 2f
-            val low = if (diagnostic) -1.5f else -1f
+            val low = -1f
             fun y(v: Float) = top + (bottom-top)*(high-v)/(high-low)
             paint.textSize = 12.dp.toPx(); paint.color = Muted.toArgb()
             paint.textAlign = Paint.Align.RIGHT
@@ -844,6 +920,11 @@ private fun PressureChart(vm: BoostModel, trace: FloatArray?, diagnostic: Boolea
                 drawLine(Edge,Offset(x,top),Offset(x,bottom),1.dp.toPx())
                 drawContext.canvas.nativeCanvas.drawText("${i*5-20} с",x,size.height-3.dp.toPx(),paint)
             }
+            if (vm.ble) {
+                val limit = y(vm.lowerLimit)
+                drawRect(LimitColor.copy(alpha = .09f), Offset(l, limit), Size(right-l, bottom-limit))
+                drawLine(LimitColor, Offset(l, limit), Offset(right, limit), 1.dp.toPx())
+            }
             for (series in 1 downTo 0) {
                 if (series == 1 && !diagnostic && vm.ble && !vm.autoActive) continue
                 val path = Path()
@@ -855,7 +936,7 @@ private fun PressureChart(vm: BoostModel, trace: FloatArray?, diagnostic: Boolea
                         series == 0 -> points[i].filteredBar
                         else -> points[i].unfilteredBar
                     }
-                    if (!v.isFinite()) { start = true; continue }
+                    if (!v.isFinite() || v !in low..high) { start = true; continue }
                     val x = right - (n-1-i)*(right-l)/400f
                     if (start) path.moveTo(x,y(v)) else path.lineTo(x,y(v))
                     start = false

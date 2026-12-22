@@ -17,7 +17,8 @@ async def main():
         await client.start_notify(CHAR, lambda _, data: frames.put_nowait(data))
         for i in range(20):
             data = await asyncio.wait_for(frames.get(), 4)
-            bar, duty, mv, target, raw, die, mode, calc, reason, seq = struct.unpack('<hHHHHhBBBB', data)
+            bar, duty, mv, target, raw, die, mode, calc, reason, seq, protocol, _ = struct.unpack('<hHHHHhBBBBBB', data)
+            assert protocol == 2
             assert -100 <= die <= 1250, f'Invalid die temperature: {die}'
             assert mode == duty == target == calc == 0, 'Expected idle bench'
             assert 0 <= raw <= 4095 and 0 <= mv <= 3300

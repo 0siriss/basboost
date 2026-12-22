@@ -3,7 +3,7 @@ package app.basboost
 import kotlin.math.sin
 
 internal fun decodeDieC(frame: ByteArray): Float? {
-    if (frame.size != 12 && frame.size != 16) return null
+    if (frame.size != 12 && frame.size != 16 && frame.size != 18) return null
     val deci = (frame[11].toInt() shl 8) or (frame[10].toInt() and 255)
     return deci.takeIf { it in -100..1250 }?.div(10f)
 }
