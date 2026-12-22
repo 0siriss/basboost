@@ -85,6 +85,8 @@ void setup() {
     auto config = service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000004",
         BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_READ);
     config->setCallbacks(&mapStore);
+    ota.attachFast(service->createCharacteristic("7431aa00-4d21-4db4-b100-000000000005",
+        BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_READ));
     service->start();
     auto advertising = BLEDevice::getAdvertising();
     advertising->addServiceUUID(serviceId);
@@ -96,6 +98,7 @@ void loop() {
     bool disconnected = restartAdvertising.exchange(false);
     ota.tick();
     if (disconnected) BLEDevice::startAdvertising();
+    if (ota.paused()) { delay(25); return; }
     if (!connected) {
         static uint32_t idleLog = 0;
         if (Serial && millis() - idleLog >= 1500) {

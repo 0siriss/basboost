@@ -23,6 +23,10 @@ class BenchOta : public BLECharacteristicCallbacks {
     uint8_t packet[244];
     size_t packetSize = 0;
     std::atomic<uint8_t> result{0};
+    std::atomic<uint32_t> accepted{0};
+    std::atomic<bool> streaming{false};
+    BLECharacteristic *fast = nullptr;
+    bool fastPacket = false;
     std::atomic<bool> cancel{false}, stalled{false};
     std::atomic<uint32_t> rebootAt{0};
 
@@ -31,6 +35,7 @@ class BenchOta : public BLECharacteristicCallbacks {
         handle = 0;
         mbedtls_sha256_free(&hash);
         filled = received = 0;
+        streaming = false;
         status = reason;
     }
 
@@ -98,14 +103,30 @@ class BenchOta : public BLECharacteristicCallbacks {
         rebootAt = millis() + 5000;
     }
 
+    // The first four bytes of a fast write are the absolute image offset.
+    // Missing or duplicated frames never advance the acknowledged prefix.
+    void processFast() {
+        if (status != 1 || !handle || filled != sizeof(header) || packetSize <= 4) return;
+        uint32_t offset;
+        memcpy(&offset, packet, sizeof(offset));
+        if (offset != received) return;
+        streaming = true;
+        packet[3] = 2;
+        process(packet + 3, packetSize - 3);
+    }
+
     void run() {
         for (;;) {
             bool pending = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500)) != 0;
             if (status == 1 && (cancel.load() || stalled.load() || millis() - last > 15000)) abortTransfer(3);
             if (pending && !stalled) {
-                if (packetSize == 1 && packet[0] == 1) cancel = false;
-                if (!cancel) process(packet, packetSize);
+                if (!fastPacket && packetSize == 1 && packet[0] == 1) cancel = false;
+                if (!cancel) {
+                    if (fastPacket) processFast();
+                    else process(packet, packetSize);
+                }
             }
+            accepted = received;
             result = status;
             if (pending) xSemaphoreGive(done);
         }
@@ -118,9 +139,12 @@ public:
                 "ota_worker", 12288, this, 4, &worker) != pdPASS) stalled = true;
     }
     bool ready() const { return !stalled.load() && worker != nullptr; }
+    bool paused() const { return streaming.load() && ready(); }
+    void attachFast(BLECharacteristic *c) { fast = c; fast->setCallbacks(this); }
     void disconnect() { cancel = true; }
     void onWrite(BLECharacteristic *c) override {
         if (!ready()) return;
+        fastPacket = c == fast;
         size_t n = c->getLength();
         if (!n || n > sizeof(packet)) { packet[0] = 0; packetSize = 1; }
         else { memcpy(packet, c->getData(), n); packetSize = n; }
@@ -130,7 +154,12 @@ public:
     }
     void onRead(BLECharacteristic *c) override {
         uint8_t reply = ready() ? result.load() : 3;
-        c->setValue(&reply, 1);
+        if (c == fast) {
+            uint8_t ack[5] = {reply};
+            uint32_t offset = accepted.load();
+            memcpy(ack + 1, &offset, sizeof(offset));
+            c->setValue(ack, sizeof(ack));
+        } else c->setValue(&reply, 1);
     }
     void tick() {
         if (rebootAt && int32_t(millis() - rebootAt.load()) >= 0) ESP.restart();
