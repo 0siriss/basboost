@@ -77,9 +77,15 @@ class BoostModel(app: Application) : AndroidViewModel(app) {
         updateStatus = "Подтвердите установку в Android"
     }
 
-    fun flashFirmware() = update("Загрузка прошивки. Удерживайте BOOT до начала передачи.") {
-        val bytes = releases.firmware(checkNotNull(releaseTag))
-        bench.flash(bytes) { updateStatus = "Передача: $it %. Отпустите BOOT. Не отключайте питание." }
+    var compatOta by mutableStateOf(false)
+    fun flashFirmware() = update("OTA: загрузка и проверка файла с GitHub…") {
+        try {
+            val bytes = releases.firmware(checkNotNull(releaseTag))
+            bench.flash(bytes, compatOta) { updateStatus = "OTA: $it" }
+        } catch (e: Exception) {
+            updateStatus = "OTA: ${e.message ?: "Ошибка обновления"}"
+            return@update
+        }
         updateStatus = "Образ принят. После перезапуска подключитесь заново и проверьте плату."
     }
     var target by mutableIntStateOf(100)

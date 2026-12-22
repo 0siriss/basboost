@@ -10,7 +10,8 @@ import android.os.Looper
 import android.os.ParcelUuid
 import java.util.UUID
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.delay
 
 /** Read-only bench telemetry. Caller supplies runtime permissions; start/stop run on main. */
 @SuppressLint("MissingPermission")
@@ -34,7 +35,7 @@ class BenchBle(
     private var subscribed = false
     private var deadline: Runnable? = null
     private val otaId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000003")
-    private var replies: Channel<Int>? = null
+    private var replies: Channel<OtaReply>? = null
     private var mtu = 23
     private val mapId = UUID.fromString("7431aa00-4d21-4db4-b100-000000000004")
     private var mapPending = false
@@ -61,60 +62,79 @@ class BenchBle(
     }
 
     @Suppress("DEPRECATION")
-    suspend fun flash(bytes: ByteArray, progress: (Int) -> Unit) {
+    suspend fun flash(bytes: ByteArray, compat: Boolean, progress: (String) -> Unit) {
         check(subscribed && replies == null && !mapPending) { "Нет соединения или идёт чтение настроек" }
         val connection = checkNotNull(gatt)
         val c = connection.getService(serviceId)?.getCharacteristic(otaId)
             ?: error("Сначала установите прошивку с OTA по USB")
-        val queue = Channel<Int>(1)
+        val queue = Channel<OtaReply>(8)
         replies = queue
-        suspend fun reply() = withTimeout(12_000) { queue.receive() }.also {
-            check(it >= 0) { "Ошибка передачи BLE" }
+        var stage = "настройка BLE"
+        var offset = 0
+        suspend fun reply(kind: OtaOp, wait: Long = 12000): OtaReply? = withTimeoutOrNull(wait) {
+            var event = queue.receive()
+            while (event.kind != kind) event = queue.receive()
+            event
         }
         suspend fun send(data: ByteArray) {
-            val ok = if (Build.VERSION.SDK_INT >= 33) {
-                connection.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+            val code = if (Build.VERSION.SDK_INT >= 33) {
+                connection.writeCharacteristic(c, data, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT)
             } else {
                 c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
                 c.value = data
-                connection.writeCharacteristic(c)
+                if (connection.writeCharacteristic(c)) 0 else -1
             }
-            check(ok) { "Плата не принимает данные" }
-            check(reply() == 0) { "Ошибка записи BLE" }
+            check(code == 0) { "Android отклонил запись: $code" }
+            val event = reply(OtaOp.WRITE) ?: error("нет ответа на запись за 12 с; переподключите BLE")
+            event.checked()
         }
-        suspend fun status(expected: Int) {
+        suspend fun status(): Int {
             check(connection.readCharacteristic(c)) { "Не удалось запросить статус ESP32" }
-            val result = reply()
-            check(result == expected) { when (result) {
-                4 -> "Удерживайте BOOT при запуске передачи и повторите"
-                5 -> "На плате уже эта или более новая версия"
-                else -> "Плата отклонила обновление (код $result)"
-            } }
+            val event = reply(OtaOp.READ) ?: error("нет ответа на чтение за 12 с; переподключите BLE")
+            return event.checked()
         }
         try {
-            if (mtu == 23 && connection.requestMtu(247)) reply()
-            val chunk = minOf(mtu, 247) - 4
-            send(byteArrayOf(1))
-            status(1)
-            var offset = 0
-            var checkpoint = 0
+            deadline?.let { main.removeCallbacks(it) }
+            if (!compat && mtu == 23) {
+                progress("согласование размера пакета BLE…")
+                if (connection.requestMtu(247)) reply(OtaOp.MTU, 3000)
+            }
+            val chunk = if (compat) 19 else mtu.coerceIn(23, 247) - 4
+            stage = "проверка BOOT"
+            progress("нажмите и удерживайте BOOT на работающей плате")
+            var attempts = 0
+            while (true) {
+                send(byteArrayOf(1))
+                val code = status()
+                if (code != 4 || ++attempts >= 20) {
+                    checkOtaStatus(code, 1)
+                    break
+                }
+                delay(500)
+            }
+            progress("отпустите BOOT. Проверка подписи на ESP32…")
+            stage = "проверка заголовка"
+            var checkpoint = 108
             while (offset < bytes.size) {
-                val end = minOf(offset + chunk, bytes.size)
+                val end = minOf(offset + chunk, bytes.size, checkpoint)
                 send(byteArrayOf(2) + bytes.copyOfRange(offset, end))
                 offset = end
                 if (offset >= checkpoint || offset == bytes.size) {
-                    status(1)
-                    progress(offset * 100 / bytes.size)
+                    checkOtaStatus(status(), 1)
+                    stage = "передача образа"
+                    progress("${offset * 100 / bytes.size}% · $offset / ${bytes.size} байт · пакет ${chunk+1} Б")
                     checkpoint = offset + 8192
                 }
             }
+            stage = "проверка образа на ESP32"
+            progress(stage)
             send(byteArrayOf(3))
-            status(2)
+            checkOtaStatus(status(), 2)
         } catch (e: Exception) {
-            if (gatt === connection) fail("Передача остановлена. Подключитесь снова.")
-            throw e
+            throw IllegalStateException("$stage ($offset Б): ${e.message}", e)
         } finally {
             if (replies === queue) replies = null
+            if (gatt === connection) armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
         }
     }
 
@@ -176,13 +196,13 @@ class BenchBle(
     private fun callbacks(epoch: Int) = object : BluetoothGattCallback() {
         override fun onMtuChanged(connection: BluetoothGatt, value: Int, status: Int) = dispatch(connection) {
             mtu = if (status == 0) value.coerceAtLeast(23) else 23
-            replies?.trySend(0)
+            replies?.trySend(OtaReply(OtaOp.MTU, status))
         }
 
         override fun onCharacteristicWrite(connection: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) = dispatch(connection) {
             if (c.uuid == mapId && mapPending && (status != 0 || !connection.readCharacteristic(c)))
                 fail("Не удалось подтвердить запись MAP. Подключитесь снова.")
-            if (c.uuid == otaId) replies?.trySend(if (status == 0) 0 else -1)
+            if (c.uuid == otaId) replies?.trySend(OtaReply(OtaOp.WRITE, status))
         }
 
         @Deprecated("Legacy callback")
@@ -199,7 +219,7 @@ class BenchBle(
                 else onConfig(config)
                 requested = null
             }
-            if (c.uuid == otaId) replies?.trySend(if (status == 0) value.singleOrNull()?.toInt() ?: -1 else -1)
+            if (c.uuid == otaId) replies?.trySend(OtaReply(OtaOp.READ, status, value.singleOrNull()?.toInt()))
         }
         private fun dispatch(connection: BluetoothGatt, action: () -> Unit) {
             main.post {
@@ -283,7 +303,7 @@ class BenchBle(
                     return@dispatch
                 }
                 val sample = Sample(u16(0).toShort().toFloat() / 100f, u16(2), u16(4) / 1000f, u16(6) / 100f, raw)
-                armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
+                if (replies == null) armTimeout(10_000, "Телеметрия устарела. Запустите снова.")
                 onStatus("BLE: телеметрия получена")
                 onSample(sample)
             }
@@ -308,6 +328,7 @@ class BenchBle(
     }
 
     private fun fail(message: String) {
+        replies?.close(IllegalStateException(message))
         cleanup()
         onStatus(message)
     }

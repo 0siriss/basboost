@@ -40,6 +40,8 @@ private val Scheme = darkColorScheme(primary = Fire, onPrimary = Ink, background
 private fun decimal(value: Float) = String.format(Locale.US, "%.2f", if (abs(value) < .005f) 0f else value)
 private fun bars(hundredths: Int) = "${decimal(hundredths / 100f)} бар"
 private fun mode(boost: Boolean) = if (boost) "BOOST" else "BASE"
+private val BoostModel.showUpdateInHeader: Boolean
+    get() = ble && updateStatus.isNotBlank() && (busy || updateStatus.startsWith("OTA:"))
 private fun Modifier.plate() = clip(Shape).background(Plate).border(1.dp, Edge, Shape)
 
 @Composable
@@ -79,7 +81,10 @@ fun Panel(vm: BoostModel, connect: () -> Unit, disconnect: () -> Unit) {
                 if (vm.ble) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp).padding(bottom = 6.dp)) {
                         Text(vm.bleStatus, color = Ice, fontWeight = FontWeight.Medium, fontSize = 14.sp)
-                        Text(when (vm.mapConfig?.real) {
+                        if (vm.showUpdateInHeader) {
+                            Text(vm.updateStatus, color = if (vm.busy) Ice else Fire, fontSize = 14.sp,
+                                lineHeight = 18.sp, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                        } else Text(when (vm.mapConfig?.real) {
                             true -> if (vm.hasSample && !vm.current.validMap) "MPXHZ6400A · Проверьте сигнал АЦП" else "MPXHZ6400A · АЦП GPIO0"
                             false -> "Симуляция давления · ESP32"
                             null -> "ESP32 · GPIO0"
@@ -394,7 +399,9 @@ private fun Settings(vm: BoostModel, editor: (Int) -> Unit, change: (Int, Boolea
         if (vm.ble) MapSettings(vm, diagnose)
         Updates(vm)
         if (vm.ble) {
-            if (!vm.hasSample && !vm.busy) Text("Нет данных. Чтобы повторить подключение, снова выберите BLE в разделе «Источник данных».", color = Muted)
+            if (!vm.hasSample && !vm.busy && !vm.showUpdateInHeader) {
+                Text("Чтобы повторить подключение, снова выберите BLE в разделе «Источник данных».", color = Muted)
+            }
             return@Column
         }
         Text("В BASE цель всегда 0.50 бар. Выбор пресета после подтверждения включает BOOST.", color = Muted)
@@ -495,12 +502,12 @@ private fun Updates(vm: BoostModel) {
     var confirm by remember(tag, canFlash) { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().plate().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("Обновления", color = White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-        Text("Приложение BasBoost 0.4.0", color = Muted, fontSize = 14.sp)
+        Text("Приложение BasBoost 0.4.1", color = Muted, fontSize = 14.sp)
         OutlinedButton(onClick = { vm.checkRelease() }, enabled = !vm.busy, modifier = Modifier.fillMaxWidth()) {
             Text("Проверить обновления на GitHub")
         }
         if (vm.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (vm.updateStatus.isNotBlank()) Text(vm.updateStatus, color = Ice, fontSize = 14.sp,
+        if (!vm.showUpdateInHeader && vm.updateStatus.isNotBlank()) Text(vm.updateStatus, color = Ice, fontSize = 14.sp,
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         if (tag != null) {
             Text("Релиз $tag", color = White, fontWeight = FontWeight.Bold)
@@ -509,6 +516,15 @@ private fun Updates(vm: BoostModel) {
             }
             Text("Первую прошивку с поддержкой OTA нужно установить через USB. Для обновления по BLE дождитесь данных от платы.",
                 color = Muted, fontSize = 14.sp)
+            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                value = vm.compatOta, enabled = !vm.busy, role = Role.Checkbox,
+                onValueChange = { vm.compatOta = it }), verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = vm.compatOta, onCheckedChange = null, enabled = !vm.busy)
+                Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                    Text("Режим совместимости BLE", color = White, fontSize = 15.sp)
+                    Text("Передача медленнее: небольшие пакеты без изменения MTU.", color = Muted, fontSize = 13.sp)
+                }
+            }
             OutlinedButton(onClick = { confirm = true }, enabled = canFlash, modifier = Modifier.fillMaxWidth()) {
                 Text("Обновить прошивку по BLE")
             }
